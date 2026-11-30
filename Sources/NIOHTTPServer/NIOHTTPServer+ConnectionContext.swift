@@ -106,23 +106,26 @@ extension NIOHTTPServer {
         /// `onEvent` is registered before `operation` starts and removed once it finishes, whether it returns or throws,
         /// so it only hears about events that happen while `operation` is running. Events are not buffered.
         ///
-        /// `onEvent` is called synchronously on the connection's event loop, concurrently with `operation`, once for
-        /// each event in the order the events happen. It must return quickly and not block: to handle events
-        /// asynchronously, yield them into an `AsyncStream`'s continuation. State such as ``remoteAddress`` is already
-        /// up to date by the time `onEvent` is called. `onEvent` is never running once this method has returned.
-        ///
         /// - Parameters:
         ///   - operation: The work to run, typically the rest of the request handler.
         ///   - onEvent: Called with each event that happens on the connection while `operation` is running.
         /// - Returns: The value returned by `operation`.
         public func withConnectionEventHandler<Return, Failure: Error>(
-            operation: () async throws(Failure) -> Return,
-            onEvent: @escaping @Sendable (ConnectionEvent) -> Void
+            operation: sending () async throws(Failure) -> Return,
+            onEvent: sending (ConnectionEvent) -> Void
         ) async throws(Failure) -> Return {
-            let handlerID = self.eventManager.registerHandler(onEvent)
-            defer { self.eventManager.removeHandler(id: handlerID) }
+            // `onEvent` is stored while `operation` runs, but is guaranteed to be removed again before this method
+            // returns, so it doesn't really escape.
+            try await withoutActuallyEscaping(onEvent) { (onEvent) async throws(Failure) -> Return in
+                // The compiler can't tell that nothing else uses this copy of `onEvent`, but it was
+                // received as `sending`, so it's safe.
+                nonisolated(unsafe) let onEvent = onEvent
 
-            return try await operation()
+                let handlerID = self.eventManager.registerHandler(unsafe onEvent)
+                defer { self.eventManager.removeHandler(id: handlerID) }
+
+                return try await operation()
+            }
         }
 
         /// Applies an `event` received on the connection to this context, then passes it to the registered handlers.

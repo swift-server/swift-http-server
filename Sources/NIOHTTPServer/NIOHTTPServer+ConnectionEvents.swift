@@ -16,6 +16,8 @@ import Synchronization
 
 @available(anyAppleOS 27.0, *)
 extension NIOHTTPServer {
+    // TODO: this is just a placeholder.
+    // Replace with the event in https://github.com/apple/swift-nio-quic-helpers/pull/14
     /// Something that happened on a connection, as reported to the handler passed to
     /// ``ConnectionContext/withConnectionEventHandler(operation:onEvent:)``.
     @nonexhaustive
@@ -35,40 +37,52 @@ extension NIOHTTPServer {
 /// never running once it has been removed, at the cost of it not being able to register or remove handlers itself.
 @available(anyAppleOS 27.0, *)
 final class ConnectionEventManager: Sendable {
-    private struct Handler {
-        var id: Int
-        var handler: @Sendable (NIOHTTPServer.ConnectionEvent) -> Void
+    /// A registered handler.
+    ///
+    /// The handler is not `Sendable`, so it is kept in a ``Disconnected``. That is safe since it is received as
+    /// `sending`, and only ever called while holding the lock.
+    private final class Handler: Sendable {
+        let id: Int
+        private let handler: Mutex<Disconnected<(NIOHTTPServer.ConnectionEvent) -> Void>>
+
+        init(id: Int, handler: sending @escaping (NIOHTTPServer.ConnectionEvent) -> Void) {
+            self.id = id
+            self.handler = Mutex(Disconnected(value: handler))
+        }
+
+        func callAsFunction(_ event: NIOHTTPServer.ConnectionEvent) {
+            // A `Disconnected` can only be used by taking its value out, so put it back once it has been called.
+            self.handler.withLock { disconnected in
+                let handler = disconnected.swap(newValue: { _ in })
+                handler(event)
+                _ = disconnected.swap(newValue: handler)
+            }
+        }
     }
 
-    private struct State {
-        var handlers: [Handler] = []
-        var nextHandlerID = 0
-    }
-
-    private let state = Mutex(State())
+    private let handlers = Mutex<[Handler]>([])
+    private let nextHandlerID = Atomic<Int>(0)
 
     /// Registers `handler` to be called with every event from now on, and returns an ID to remove it with.
-    func registerHandler(_ handler: @escaping @Sendable (NIOHTTPServer.ConnectionEvent) -> Void) -> Int {
-        self.state.withLock { state in
-            let id = state.nextHandlerID
-            state.nextHandlerID += 1
-            state.handlers.append(Handler(id: id, handler: handler))
-            return id
-        }
+    func registerHandler(_ handler: sending @escaping (NIOHTTPServer.ConnectionEvent) -> Void) -> Int {
+        let id = self.nextHandlerID.wrappingAdd(1, ordering: .relaxed).oldValue
+        let registeredHandler = Handler(id: id, handler: handler)
+        self.handlers.withLock { $0.append(registeredHandler) }
+        return id
     }
 
     /// Removes the handler registered with `id`. It is not called again.
     func removeHandler(id: Int) {
-        self.state.withLock { state in
-            state.handlers.removeAll { $0.id == id }
+        self.handlers.withLock { handlers in
+            handlers.removeAll { $0.id == id }
         }
     }
 
     /// Calls every registered handler with `event`, in the order they were registered.
     func send(_ event: NIOHTTPServer.ConnectionEvent) {
-        self.state.withLock { state in
-            for handler in state.handlers {
-                handler.handler(event)
+        self.handlers.withLock { handlers in
+            for handler in handlers {
+                handler(event)
             }
         }
     }
