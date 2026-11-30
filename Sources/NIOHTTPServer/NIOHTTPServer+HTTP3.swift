@@ -267,7 +267,6 @@ extension NIOHTTPServer {
         _ body: (any Channel, AsyncStream<HTTP3Connection>) async throws -> Void
     ) async throws {
         var bootstrap = DatagramBootstrap(group: eventLoop)
-            .channelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
 
         if socket.sharesPort {
             bootstrap = bootstrap.channelOption(ChannelOptions.socketOption(.so_reuseport), value: 1)

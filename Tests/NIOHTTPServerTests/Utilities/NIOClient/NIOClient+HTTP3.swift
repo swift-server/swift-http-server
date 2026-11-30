@@ -95,35 +95,34 @@ extension DatagramBootstrap {
         http3ConnectionSettings: HTTP3Settings = .init(),
         additionalConnectionChannelInitializer: (@Sendable (any Channel) throws -> Void)? = nil
     ) async throws -> TestHTTP3Client {
-        try await self.channelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
-            .bind(host: "127.0.0.1", port: 0) { channel in
-                channel.eventLoop.makeCompletedFuture {
-                    let quicHandler = QUICHandler(
-                        channel: channel,
-                        quicConfiguration: quicConfiguration,
-                        asyncVerifier: try! .init(
-                            trustRootsPath: trustRootsPath,
-                            certificateVerification: .noHostnameVerification,
-                            eventLoop: channel.eventLoop
-                        ),
-                        authenticator: nil,
-                        logger: logger,
-                        inboundConnectionInitializer: { _, _ in fatalError() },
-                        inboundStreamInitializer: { _ in fatalError() },
-                        noMoreConnections: {}
-                    )
-                    try channel.pipeline.syncOperations.addHandler(quicHandler)
+        try await self.bind(host: "127.0.0.1", port: 0) { channel in
+            channel.eventLoop.makeCompletedFuture {
+                let quicHandler = QUICHandler(
+                    channel: channel,
+                    quicConfiguration: quicConfiguration,
+                    asyncVerifier: try! .init(
+                        trustRootsPath: trustRootsPath,
+                        certificateVerification: .noHostnameVerification,
+                        eventLoop: channel.eventLoop
+                    ),
+                    authenticator: nil,
+                    logger: logger,
+                    inboundConnectionInitializer: { _, _ in fatalError() },
+                    inboundStreamInitializer: { _ in fatalError() },
+                    noMoreConnections: {}
+                )
+                try channel.pipeline.syncOperations.addHandler(quicHandler)
 
-                    return TestHTTP3Client(
-                        quicChannel: channel,
-                        quicHandler: NIOLoopBound(quicHandler, eventLoop: channel.eventLoop),
-                        logger: logger,
-                        settings: http3ConnectionSettings,
-                        configuration: http3ClientConfiguration,
-                        additionalConnectionChannelInitializer: additionalConnectionChannelInitializer
-                    )
-                }
+                return TestHTTP3Client(
+                    quicChannel: channel,
+                    quicHandler: NIOLoopBound(quicHandler, eventLoop: channel.eventLoop),
+                    logger: logger,
+                    settings: http3ConnectionSettings,
+                    configuration: http3ClientConfiguration,
+                    additionalConnectionChannelInitializer: additionalConnectionChannelInitializer
+                )
             }
+        }
     }
 }
 
