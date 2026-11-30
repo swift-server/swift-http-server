@@ -64,7 +64,8 @@ extension NIOHTTPServer {
         let inboundConnectionIterationError = await withDiscardingTaskGroup { connectionGroup -> (any Error)? in
             do {
                 for try await upgradeResult in connectionStream {
-                    connectionGroup.addTask {
+                    let executor = upgradeResult.eventLoop as? any TaskExecutor
+                    connectionGroup.addTask(executorPreference: executor) {
                         await self.dispatchSecureConnection(
                             upgradeResult: upgradeResult,
                             connectionHandler: connectionHandler
@@ -199,7 +200,7 @@ extension NIOHTTPServer {
                             logger: self.logger,
                             context: context
                         ) { request, requestContext, inboundIterator, outbound in
-                            _ = await self.invokeHandler(
+                            await self.invokeHandler(
                                 request: request,
                                 requestContext: requestContext,
                                 inboundIterator: inboundIterator,
@@ -245,10 +246,15 @@ extension NIOHTTPServer {
         addressContinuation: AsyncThrowingStream<NIOCore.SocketAddress, any Error>.Continuation,
         connectionHandler: Handler
     ) {
-        group.addTask(name: "Secure Upgrade over \(address)") {
+        let listeningSocketEventLoop = self.eventLoopGroup.any()
+        let listeningSocketExecutor = listeningSocketEventLoop as? any TaskExecutor
+
+        group.addTask(name: "Secure Upgrade over \(address)", executorPreference: listeningSocketExecutor) {
             try await self.withTCPChannel(
                 address: address,
                 addressContinuation: addressContinuation,
+                listeningSocketGroup: listeningSocketEventLoop,
+                acceptedConnectionsGroup: self.eventLoopGroup,
                 childChannelInitializer: { channel in
                     self.setupSecureUpgradeConnection(channel: channel, configuration: configuration)
                 }
@@ -274,7 +280,7 @@ extension NIOHTTPServer {
                         .map { TimeAmount($0) },
                     keepalive: nil
                 ),
-                http2HandlerConfiguration: .init(httpServerHTTP2Configuration: configuration),
+                http2HandlerConfiguration: .init(configuration),
                 streamInitializer: { http2StreamChannel in
                     http2StreamChannel.eventLoop.makeCompletedFuture {
                         try http2StreamChannel.pipeline.syncOperations
@@ -327,7 +333,29 @@ extension NIOHTTPServer {
             )
             let alpnHandler = self.makeALPNHandler(channel: channel, http2Config: configuration.http2Configuration)
 
-            try channel.pipeline.syncOperations.addHandlers([sslHandler, alpnHandler])
+            let isHandshakeLimitEnabled = self.configuration.tcpConnectionLimits.maxConcurrentTLSHandshakes != nil
+
+            do {
+                try channel.pipeline.syncOperations.addHandlers([sslHandler, alpnHandler])
+            } catch {
+                if isHandshakeLimitEnabled {
+                    // A handshake slot was taken when this connection was accepted. Since we failed to set up this
+                    // connection channel, let's release the handshake slot.
+                    channel.parent?.pipeline.fireUserInboundEventTriggered(
+                        ConnectionLimitHandler.TLSHandshakeFinished()
+                    )
+                }
+
+                throw error
+            }
+
+            if isHandshakeLimitEnabled {
+                alpnHandler.protocolNegotiationResult.assumeIsolated().whenComplete { _ in
+                    channel.parent?.pipeline.fireUserInboundEventTriggered(
+                        ConnectionLimitHandler.TLSHandshakeFinished()
+                    )
+                }
+            }
 
             return alpnHandler.protocolNegotiationResult
         }
@@ -364,7 +392,8 @@ extension NIOHTTPServer {
 
             case (.negotiated, _), (.fallback, _):
                 // The negotiated result was an unsupported protocol, or ALPN negotiation failed / never took place.
-                return channel.close().flatMap { channel.eventLoop.makeFailedFuture(NIOHTTP2Errors.invalidALPNToken()) }
+                channel.close(promise: nil)
+                return channel.eventLoop.makeFailedFuture(NIOHTTP2Errors.invalidALPNToken())
             }
         }
     }

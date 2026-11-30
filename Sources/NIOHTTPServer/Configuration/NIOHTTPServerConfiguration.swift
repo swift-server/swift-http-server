@@ -137,19 +137,28 @@ public struct NIOHTTPServerConfiguration: Sendable {
         /// The number of concurrent streams on the HTTP/2 connection.
         public var maxConcurrentStreams: Int
 
+        /// Whether the server is willing to receive Extended CONNECT requests.
+        ///
+        /// - SeeAlso: https://www.rfc-editor.org/rfc/rfc8441#section-3. Corresponds to
+        ///   `SETTINGS_ENABLE_CONNECT_PROTOCOL`.
+        public var enableConnectProtocol: Bool
+
         /// - Parameters:
         ///   - maxFrameSize: The maximum frame size to be used in connections.
         ///   - targetWindowSize: The target window size for connections. This will also be set as the initial window
         ///     size.
         ///   - maxConcurrentStreams: The maximum number of concurrent streams permitted on connections.
+        ///   - enableConnectProtocol: Whether the server is willing to receive Extended CONNECT requests.
         public init(
             maxFrameSize: Int = Self.defaultMaxFrameSize,
             targetWindowSize: Int = Self.defaultTargetWindowSize,
-            maxConcurrentStreams: Int = Self.defaultMaxConcurrentStreams
+            maxConcurrentStreams: Int = Self.defaultMaxConcurrentStreams,
+            enableConnectProtocol: Bool = Self.defaultEnableConnectProtocol
         ) {
             self.maxFrameSize = maxFrameSize
             self.targetWindowSize = targetWindowSize
             self.maxConcurrentStreams = maxConcurrentStreams
+            self.enableConnectProtocol = enableConnectProtocol
         }
 
         @inlinable
@@ -161,13 +170,22 @@ public struct NIOHTTPServerConfiguration: Sendable {
         @inlinable
         static var defaultMaxConcurrentStreams: Int { 100 }
 
-        /// Default values. The max frame size defaults to 2^14, the target window size defaults to 2^16-1, and the max
-        /// concurrent streams default to 100.
+        @inlinable
+        static var defaultEnableConnectProtocol: Bool { false }
+
+        /// The default HTTP/2 configuration.
+        ///
+        /// Uses the following default values:
+        /// - `maxFrameSize`: 2^14 (16384)
+        /// - `targetWindowSize`: 2^16 - 1 (65535)
+        /// - `maxConcurrentStreams`: 100
+        /// - `enableConnectProtocol`: `false`
         public static var defaults: Self {
             Self(
                 maxFrameSize: Self.defaultMaxFrameSize,
                 targetWindowSize: Self.defaultTargetWindowSize,
-                maxConcurrentStreams: Self.defaultMaxConcurrentStreams
+                maxConcurrentStreams: Self.defaultMaxConcurrentStreams,
+                enableConnectProtocol: Self.defaultEnableConnectProtocol
             )
         }
     }
@@ -264,6 +282,49 @@ public struct NIOHTTPServerConfiguration: Sendable {
         public static var defaults: Self { .init() }
     }
 
+    /// Configuration for connection limits imposed by the TCP listening socket.
+    public struct TCPConnectionLimits: Sendable, Hashable {
+        /// The maximum number of accepted TCP connections that may be open at once. `nil` means unlimited.
+        ///
+        /// When this limit is reached, the listener socket stops accepting new connections until existing connections
+        /// close.
+        ///
+        /// - Precondition: Must be greater than 0 if non-`nil`.
+        public var maxConnections: Int?
+
+        /// The maximum number of new connections accepted per second. A burst of up to this many is accepted at once;
+        /// after that, capacity refills at this rate. `nil` means unlimited.
+        ///
+        /// When the rate is exhausted, `accept()` calls on the listening socket are held back until the rate limiter
+        /// permits.
+        ///
+        /// - Precondition: Must be between 1 and 1,000,000,000 if non-`nil`.
+        public var newConnectionsPerSecond: Int?
+
+        /// The maximum number of connections that can be in the TLS handshake stage at once. `nil` means unlimited.
+        ///
+        /// When this limit is reached, new connections are immediately closed as soon as they are accepted.
+        ///
+        /// - Precondition: Must be greater than 0 if non-`nil`, and can only be set when
+        ///   ``NIOHTTPServerConfiguration/transportSecurity`` is TLS or mTLS.
+        public var maxConcurrentTLSHandshakes: Int?
+
+        /// Whether any of the limits are set.
+        var isEnabled: Bool {
+            self.maxConnections != nil || self.newConnectionsPerSecond != nil || self.maxConcurrentTLSHandshakes != nil
+        }
+
+        /// The default TCP connection limits.
+        ///
+        /// Uses the following default values:
+        /// - ``maxConnections``: `nil` (no limit on the number of open connections).
+        /// - ``newConnectionsPerSecond``: `nil` (no limit on the rate of new connections).
+        /// - ``maxConcurrentTLSHandshakes``: `nil` (no limit on the number of concurrent TLS handshakes)
+        public static var defaults: Self {
+            Self(maxConnections: nil, newConnectionsPerSecond: nil, maxConcurrentTLSHandshakes: nil)
+        }
+    }
+
     /// Configuration options for graceful shutdown behavior.
     public struct GracefulShutdownConfiguration: Sendable, Hashable {
         /// The maximum amount of time that the connection has to close gracefully before being forcefully closed.
@@ -301,60 +362,52 @@ public struct NIOHTTPServerConfiguration: Sendable {
 
     /// TLS configuration for the server.
     ///
-    /// - Precondition: Must be compatible with ``supportedHTTPVersions``:
+    /// - Precondition: Must be compatible with ``supportedHTTPVersions`` and ``tcpConnectionLimits``:
     ///   - `transportSecurity == .mTLS` is not supported when `supportedHTTPVersions` contains `.http3`.
     ///   - Raw Public Key credentials are only supported when `supportedHTTPVersions == [.http3]`.
     ///   - When `supportedHTTPVersions` contains `.http2` and `.http3`, TLS credentials must be provided as PEM files
     ///     on disk. Other credential sources are not supported.
     ///   - `transportSecurity` can only be set to `.plaintext` when `supportedHTTPVersions == [.http1_1]`.
+    ///   - `transportSecurity` cannot be set to `.plaintext` when `tcpConnectionLimits.maxConcurrentTLSHandshakes` is
+    ///     set.
     public var transportSecurity: TransportSecurity {
         didSet {
-            do {
-                try self.validateTransportConfiguration()
-            } catch {
-                preconditionFailure("\(error)")
-            }
+            self.preconditionValidTransportConfiguration()
+            self.preconditionValidConnectionLimits()
         }
     }
 
     /// The HTTP protocol versions the server advertises and accepts connections for.
     ///
-    /// - Precondition: Must not be empty, and must be compatible with ``transportSecurity``:
+    /// - Precondition: Must not be empty, and must be compatible with ``transportSecurity`` and
+    ///   ``tcpConnectionLimits``:
     ///   - `transportSecurity == .mTLS` is not supported when `supportedHTTPVersions` contains `.http3`.
     ///   - Raw Public Key credentials are only supported when `supportedHTTPVersions == [.http3]`.
     ///   - When `supportedHTTPVersions` contains `.http2` and `.http3`, TLS credentials must be provided as PEM files
     ///     on disk. Other credential sources are not supported.
     ///   - `transportSecurity` can only be set to `.plaintext` when `supportedHTTPVersions == [.http1_1]`.
+    ///   - `tcpConnectionLimits` can only be set when `supportedHTTPVersions` contains `.http1_1` or `.http2`.
     public var supportedHTTPVersions: Set<HTTPVersion> {
         didSet {
             if self.supportedHTTPVersions.isEmpty {
                 preconditionFailure(NIOHTTPServerConfigurationError.noSupportedHTTPVersionsSpecified.description)
             }
 
-            do {
-                try self.validateTransportConfiguration()
-            } catch {
-                preconditionFailure("\(error)")
-            }
+            self.preconditionValidTransportConfiguration()
+            self.preconditionValidConnectionLimits()
         }
     }
 
     /// Backpressure strategy to use in the server.
     public var backpressureStrategy: BackPressureStrategy
 
-    /// The maximum number of concurrent connections the server will accept.
+    /// Connection limits imposed by the TCP listening socket.
     ///
-    /// When this limit is reached, the server stops accepting new connections until existing ones close. `nil` means
-    /// unlimited (the default).
-    ///
-    /// - Note: Connection limits are not currently supported over HTTP/3.
-    ///
-    /// - Precondition: Must be greater than 0 if non-`nil`.
-    public var maxConnections: Int? {
+    /// - Precondition: TCP connection limits can only be set when ``supportedHTTPVersions`` contains HTTP/1.1 and/or
+    ///   HTTP/2. Each limit must also be valid (see ``TCPConnectionLimits``).
+    public var tcpConnectionLimits: TCPConnectionLimits {
         didSet {
-            if let maxConnections, maxConnections <= 0 {
-                preconditionFailure("`maxConnections` must be greater than 0.")
-            }
+            self.preconditionValidConnectionLimits()
         }
     }
 
@@ -384,7 +437,7 @@ public struct NIOHTTPServerConfiguration: Sendable {
 
     /// Create a new configuration with multiple bind targets.
     ///
-    /// Other configuration properties (``backpressureStrategy``, ``maxConnections``, ``connectionTimeouts``,
+    /// Other configuration properties (``backpressureStrategy``, ``tcpConnectionLimits``, ``connectionTimeouts``,
     /// ``gracefulShutdown``) are initialized to their defaults and can be set on the resulting value before passing it
     /// to ``NIOHTTPServer``.
     ///
@@ -409,7 +462,7 @@ public struct NIOHTTPServerConfiguration: Sendable {
         self.supportedHTTPVersions = supportedHTTPVersions
         self.transportSecurity = transportSecurity
         self.backpressureStrategy = .defaults
-        self.maxConnections = nil
+        self.tcpConnectionLimits = .defaults
         self.connectionTimeouts = .defaults
         self.gracefulShutdown = .defaults
 
@@ -419,7 +472,7 @@ public struct NIOHTTPServerConfiguration: Sendable {
 
     /// Create a new configuration with a single bind target.
     ///
-    /// Other configuration properties (``backpressureStrategy``, ``maxConnections``, ``connectionTimeouts``,
+    /// Other configuration properties (``backpressureStrategy``, ``tcpConnectionLimits``, ``connectionTimeouts``,
     /// ``gracefulShutdown``) are initialized to their defaults and can be set on the resulting value before passing it
     /// to ``NIOHTTPServer``.
     ///
