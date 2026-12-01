@@ -45,7 +45,8 @@ var traits: Set<Trait> = [
     ),
     .trait(
         name: "UnstableHTTPDatagrams",
-        description: "Enables support for reading and writing unreliable HTTP datagrams"
+        description: "Enables support for reading and writing unreliable HTTP datagrams",
+        enabledTraits: ["HTTP3"]
     ),
 ]
 

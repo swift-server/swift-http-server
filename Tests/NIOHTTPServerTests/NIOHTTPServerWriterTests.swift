@@ -20,7 +20,7 @@ import Testing
 
 @testable import NIOHTTPServer
 
-#if HTTP3 && UnstableHTTPDatagrams
+#if UnstableHTTPDatagrams
 import NIOHTTP3
 #endif
 
@@ -96,7 +96,7 @@ struct NIOHTTPServerWriterTests {
         #expect(trailer == .end(self.trailerSampleTwo))
     }
 
-    #if HTTP3 && UnstableHTTPDatagrams
+    #if UnstableHTTPDatagrams
     @Test("takeDatagramWriter vends no datagram writer when not available")
     @available(anyAppleOS 27.0, *)
     func takeDatagramWriterVendsNilWhenNotAvailable() async throws {
@@ -171,7 +171,7 @@ struct NIOHTTPServerWriterTests {
         #expect(firstDatagram?.streamID == 4)
         #expect(firstDatagram?.payload == ByteBuffer([1]))
     }
-    #endif  // HTTP3 && UnstableHTTPDatagrams
+    #endif  // UnstableHTTPDatagrams
 }
 
 extension HTTPField.Name {
