@@ -334,7 +334,7 @@ struct TestHelpers {
         }
     }
 
-    #if HTTP3 && UnstableHTTPDatagrams
+    #if UnstableHTTPDatagrams
     static func withHTTP3ClientServerConnectionAndRequestChannel(
         clientConfiguration: TestClientConnection.Configuration,
         server: NIOHTTPServer,
@@ -361,7 +361,7 @@ struct TestHelpers {
             }
         }
     }
-    #endif  // HTTP3 && UnstableHTTPDatagrams
+    #endif  // UnstableHTTPDatagrams
 
     /// Reads from `responseIterator` and asserts each part matches the expected head, body, and trailers in order.
     static func validateResponse(
@@ -541,7 +541,7 @@ extension TestHelpers {
         return (server, clientConfiguration)
     }
 
-    #if HTTP3 && UnstableHTTPDatagrams
+    #if UnstableHTTPDatagrams
     /// Reads the next datagram from `reader`, returning its bytes, or `nil` if the datagram stream has ended.
     static func readDatagram(_ reader: inout NIOHTTPServer.DatagramReader) async throws -> [UInt8]? {
         var bytes: [UInt8] = []
@@ -558,7 +558,7 @@ extension TestHelpers {
 
         return hasEnded ? nil : bytes
     }
-    #endif  // HTTP3 && UnstableHTTPDatagrams
+    #endif  // UnstableHTTPDatagrams
 }
 
 @available(anyAppleOS 27.0, *)
