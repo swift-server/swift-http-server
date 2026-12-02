@@ -18,7 +18,7 @@ import NIOHTTPTypes
 
 @testable import NIOHTTPServer
 
-@available(anyAppleOS 26.0, *)
+@available(anyAppleOS 27.0, *)
 extension NIOHTTPServer {
     /// Starts serving with the Secure Upgrade transport using the provided testing channel instead of using
     /// `ServerBootstrap` as `NIOHTTPServer` normally does.
@@ -36,7 +36,7 @@ extension NIOHTTPServer {
     {
         // The server requires a NIOAsyncChannel, so we create one from the test channel
         let testAsyncChannel = try await testChannel.eventLoop.submit {
-            try NIOAsyncChannel<EventLoopFuture<NIOHTTPServer.NegotiatedChannel>, Never>(
+            try NIOAsyncChannel<EventLoopFuture<NIOHTTPServer.NegotiationResult>, Never>(
                 wrappingChannelSynchronously: testChannel,
                 configuration: .init()
             )
@@ -48,9 +48,11 @@ extension NIOHTTPServer {
         try self.addressesBound([.init(ipAddress: "127.0.0.1", port: 8000)])
         _ = try await self.listeningAddresses
 
-        try await self.serveSecureUpgrade(
-            serverChannel: testAsyncChannel,
-            connectionHandler: NIOHTTPServerDefaultConnectionHandler(handler: handler)
-        )
+        try await testAsyncChannel.executeThenClose { inbound in
+            try await self.serveSecureUpgrade(
+                connectionStream: inbound,
+                connectionHandler: NIOHTTPServerDefaultConnectionHandler(handler: handler)
+            )
+        }
     }
 }

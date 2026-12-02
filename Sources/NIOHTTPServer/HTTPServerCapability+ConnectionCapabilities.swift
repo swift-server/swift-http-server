@@ -15,7 +15,7 @@
 public import HTTPAPIs
 public import X509
 
-@available(anyAppleOS 26.0, *)
+@available(anyAppleOS 27.0, *)
 extension HTTPServerCapability {
     /// A request-context capability exposing connection-scoped peer and local addresses.
     ///
@@ -31,6 +31,16 @@ extension HTTPServerCapability {
         var localAddress: NIOHTTPServer.SocketAddress? { get }
     }
 
+    /// A request-context capability exposing the application-level HTTP version.
+    ///
+    /// Servers whose request context conforms to this capability surface the
+    /// HTTP version in use on the connection carrying the request, whether it
+    /// was negotiated via ALPN or fixed by a plaintext listener.
+    public protocol HTTPVersion: RequestContext {
+        /// The application-level HTTP version in use on the connection.
+        var httpVersion: NIOHTTPServer.HTTPVersion { get }
+    }
+
     /// A request-context capability exposing the validated peer certificate chain.
     ///
     /// Servers whose request context conforms to this capability surface the
@@ -39,7 +49,7 @@ extension HTTPServerCapability {
     /// derived.
     public protocol PeerCertificate: RequestContext {
         /// The peer's validated certificate chain, when available.
-        var peerCertificateChain: X509.ValidatedCertificateChain? { get async throws }
+        var validatedPeerCertificateChain: X509.ValidatedCertificateChain? { get }
     }
 
     /// A request-context capability that lets a request handler signal that the
@@ -49,8 +59,8 @@ extension HTTPServerCapability {
     /// to indicate that the underlying connection should be closed once the
     /// in-flight response has been sent. Implementations make the signal
     /// effective on a best-effort basis (HTTP/1.1 typically appends
-    /// `Connection: close` and closes the channel; HTTP/2 typically sends
-    /// `GOAWAY` and lets in-flight streams complete normally).
+    /// `Connection: close` and closes the channel; HTTP/2 and HTTP/3 typically send
+    /// `GOAWAY` and let in-flight streams complete normally).
     public protocol CloseableConnection: RequestContext {
         /// Signal that the connection should close after the current response.
         ///

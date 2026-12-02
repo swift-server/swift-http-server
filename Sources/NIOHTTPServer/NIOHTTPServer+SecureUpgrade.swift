@@ -27,12 +27,20 @@ import NIOSSL
 import NIOTLS
 import X509
 
-@available(anyAppleOS 26.0, *)
+@available(anyAppleOS 27.0, *)
 extension NIOHTTPServer {
-    typealias NegotiatedChannel = NIONegotiatedHTTPVersion<
-        HTTP1ChildConnection,
-        (any Channel, NIOHTTP2Handler.AsyncStreamMultiplexer<NIOAsyncChannel<HTTPRequestPart, HTTPResponsePart>>)
-    >
+    struct NegotiationResult {
+        enum NegotiatedChannel {
+            case http1_1(HTTP1ChildConnection)
+            case http2(
+                any Channel,
+                NIOHTTP2Handler.AsyncStreamMultiplexer<HTTPRequestChannelAndCancellationSignal>
+            )
+        }
+
+        let channel: NegotiatedChannel
+        let validatedPeerCertificateChain: X509.ValidatedCertificateChain?
+    }
 
     /// Serves incoming connections. Each connection undergoes ALPN negotiation to determine whether to use HTTP/1.1 or
     /// HTTP/2, and requests are then handled over the negotiated protocol.
@@ -41,94 +49,97 @@ extension NIOHTTPServer {
     /// connection errors are handled within the child tasks and do not affect other connections.
     ///
     /// - Parameters:
-    ///   - serverChannel: The async channel that produces incoming connections.
+    ///   - connectionStream: The stream of incoming connections.
     ///   - connectionHandler: The connection handler invoked for each accepted connection.
     ///
     /// - Throws: If an error occurs while iterating the incoming connection stream.
     func serveSecureUpgrade<Handler: NIOHTTPServerConnectionHandler>(
-        serverChannel: NIOAsyncChannel<EventLoopFuture<NegotiatedChannel>, Never>,
+        connectionStream: NIOAsyncChannelInboundStream<EventLoopFuture<NegotiationResult>>,
         connectionHandler: Handler
     ) async throws {
-        try await serverChannel.executeThenClose { inbound in
-            // We don't use a `withThrowingDiscardingTaskGroup` here because an error thrown from the body or a child
-            // task would immediately propagate upwards, cancelling all child tasks and bringing down the entire server.
-            // We instead use a non-throwing discarding task group so that errors in the body (e.g. from iterating
-            // `inbound`) must be caught and handled directly.
-            let inboundConnectionIterationError = await withDiscardingTaskGroup { connectionGroup -> (any Error)? in
-                do {
-                    for try await upgradeResult in inbound {
-                        connectionGroup.addTask {
-                            await self.dispatchSecureConnection(
-                                upgradeResult: upgradeResult,
-                                connectionHandler: connectionHandler
-                            )
-                        }
+        // We don't use a `withThrowingDiscardingTaskGroup` here because an error thrown from the body or a child
+        // task would immediately propagate upwards, cancelling all child tasks and bringing down the entire server.
+        // We instead use a non-throwing discarding task group so that errors in the body (e.g. from iterating
+        // `inbound`) must be caught and handled directly.
+        let inboundConnectionIterationError = await withDiscardingTaskGroup { connectionGroup -> (any Error)? in
+            do {
+                for try await upgradeResult in connectionStream {
+                    let executor = upgradeResult.eventLoop as? any TaskExecutor
+                    connectionGroup.addTask(executorPreference: executor) {
+                        await self.dispatchSecureConnection(
+                            upgradeResult: upgradeResult,
+                            connectionHandler: connectionHandler
+                        )
                     }
-
-                    return nil
-                } catch {
-                    return error
                 }
-            }
 
-            if let inboundConnectionIterationError {
-                // The error occurred while iterating the inbound connection stream
-                throw inboundConnectionIterationError
+                return nil
+            } catch {
+                return error
             }
+        }
+
+        if let inboundConnectionIterationError {
+            // The error occurred while iterating the inbound connection stream
+            throw inboundConnectionIterationError
         }
     }
 
     private func dispatchSecureConnection<Handler: NIOHTTPServerConnectionHandler>(
-        upgradeResult: EventLoopFuture<NegotiatedChannel>,
+        upgradeResult: EventLoopFuture<NegotiationResult>,
         connectionHandler: Handler
     ) async {
-        let negotiatedChannel: NegotiatedChannel
+        let result: NegotiationResult
         do {
-            negotiatedChannel = try await upgradeResult.get()
+            result = try await upgradeResult.get()
         } catch {
-            self.logger.debug("Negotiating ALPN failed", metadata: ["error": "\(error)"])
+            self.logger.debug("Negotiating ALPN failed", error: error)
             return
         }
 
-        switch negotiatedChannel {
+        switch result.channel {
         case .http1_1(let child):
             // The dispatcher owns the channel's `executeThenClose` so the
             // `NIOAsyncWriter` is finished cleanly whether or not the
             // connection handler called `handleRequests`.
             do {
                 try await child.asyncChannel.executeThenClose { inbound, outbound in
-                    let chainFuture = child.asyncChannel.channel.nioSSL_peerValidatedCertificateChain()
                     let context = NIOHTTPServer.makeHTTP1ConnectionContext(
+                        httpVersion: .http1_1,
                         requestChannel: child.asyncChannel,
                         closeFlag: child.closeFlag,
-                        peerCertificateChainFuture: chainFuture
+                        validatedPeerCertificateChain: result.validatedPeerCertificateChain
                     )
                     let connection = Connection(
                         server: self,
                         context: context,
-                        httpProtocol: .http1_1(inbound: inbound, outbound: outbound)
+                        httpProtocol: .http1_1(
+                            channel: child.asyncChannel.channel,
+                            inbound: inbound,
+                            outbound: outbound,
+                            clientClosed: child.clientClosed
+                        )
                     )
                     do {
                         try await connectionHandler.handleConnection(connection: connection, context: context)
                     } catch {
                         self.logger.debug(
                             "Error thrown by connection handler",
-                            metadata: ["error": "\(error)"]
+                            error: error
                         )
                     }
                 }
             } catch {
                 self.logger.debug(
                     "Error handling HTTP/1.1 connection",
-                    metadata: ["error": "\(error)"]
+                    error: error
                 )
             }
 
-        case .http2((let connectionChannel, let multiplexer)):
-            let chainFuture = connectionChannel.nioSSL_peerValidatedCertificateChain()
+        case .http2(let connectionChannel, let multiplexer):
             let context = NIOHTTPServer.makeHTTP2ConnectionContext(
                 connectionChannel: connectionChannel,
-                peerCertificateChainFuture: chainFuture
+                validatedPeerCertificateChain: result.validatedPeerCertificateChain
             )
             let connection = Connection(
                 server: self,
@@ -142,7 +153,7 @@ extension NIOHTTPServer {
             } catch {
                 self.logger.debug(
                     "Error thrown by connection handler",
-                    metadata: ["error": "\(error)"]
+                    error: error
                 )
             }
         }
@@ -151,13 +162,13 @@ extension NIOHTTPServer {
     /// Builds a ``ConnectionContext`` for an HTTP/2 connection channel.
     static func makeHTTP2ConnectionContext(
         connectionChannel: any Channel,
-        peerCertificateChainFuture: EventLoopFuture<NIOSSL.ValidatedCertificateChain?>?
+        validatedPeerCertificateChain: X509.ValidatedCertificateChain?
     ) -> ConnectionContext {
         ConnectionContext(
             httpVersion: .http2,
             remoteAddress: try? NIOHTTPServer.SocketAddress(connectionChannel.remoteAddress),
             localAddress: try? NIOHTTPServer.SocketAddress(connectionChannel.localAddress),
-            peerCertificateChainFuture: peerCertificateChainFuture,
+            validatedPeerCertificateChain: validatedPeerCertificateChain,
             closeBacking: .http2(connectionChannel: connectionChannel)
         )
     }
@@ -172,7 +183,7 @@ extension NIOHTTPServer {
     /// - Note: Stream iteration errors are logged but do not propagate to the caller.
     func handleHTTP2Connection<Handler: HTTPServerRequestHandler>(
         connectionChannel: any Channel,
-        multiplexer: NIOHTTP2Handler.AsyncStreamMultiplexer<NIOAsyncChannel<HTTPRequestPart, HTTPResponsePart>>,
+        multiplexer: NIOHTTP2Handler.AsyncStreamMultiplexer<HTTPRequestChannelAndCancellationSignal>,
         handler: Handler,
         context: ConnectionContext
     ) async
@@ -183,19 +194,27 @@ extension NIOHTTPServer {
     {
         await withDiscardingTaskGroup { streamGroup in
             do {
-                for try await streamChannel in multiplexer.inbound {
+                for try await stream in multiplexer.inbound {
                     streamGroup.addTask {
-                        await self.handleHTTP2StreamChannel(
-                            channel: streamChannel,
-                            handler: handler,
+                        await stream.channel.withRequest(
+                            clientClosed: stream.clientClosed,
+                            logger: self.logger,
                             context: context
-                        )
+                        ) { request, requestContext, inboundIterator, outbound in
+                            await self.invokeHandler(
+                                request: request,
+                                requestContext: requestContext,
+                                inboundIterator: inboundIterator,
+                                outbound: outbound,
+                                handler: handler
+                            )
+                        }
                     }
                 }
             } catch {
-                self.logger.error(
+                self.logger.debug(
                     "Error thrown while iterating over incoming HTTP/2 streams",
-                    metadata: ["error": "\(error)"]
+                    error: error
                 )
             }
 
@@ -208,74 +227,49 @@ extension NIOHTTPServer {
             } catch ChannelError.alreadyClosed {
                 ()
             } catch {
-                self.logger.error(
+                self.logger.debug(
                     "Error thrown while closing the HTTP/2 connection channel",
-                    metadata: ["error": "\(error)"]
+                    error: error
                 )
             }
         }
     }
 
-    func setupSecureUpgradeServerChannels(
-        bindTargets: [NIOHTTPServerConfiguration.BindTarget],
-        supportedHTTPVersions: Set<NIOHTTPServerConfiguration.HTTPVersion>,
-        sslContext: NIOSSLContext
-    ) async throws -> [(NIOAsyncChannel<EventLoopFuture<NegotiatedChannel>, Never>, ServerQuiescingHelper)] {
-        let bootstrap = ServerBootstrap(group: self.eventLoopGroup)
-            .serverChannelOption(.socketOption(.so_reuseaddr), value: 1)
+    /// Adds a child task to `group` that binds a listener at `address` and serves connections on it until the task is
+    /// cancelled or the server shuts down gracefully. Each accepted connection negotiates HTTP/1.1 or HTTP/2 via ALPN.
+    ///
+    /// - Note: The bind address is yielded to the provided `addressContinuation` immediately after the TCP socket has
+    ///   been bound.
+    func addSecureUpgradeListener<Handler: NIOHTTPServerConnectionHandler>(
+        to group: inout ThrowingDiscardingTaskGroup<any Error>,
+        address: NIOCore.SocketAddress,
+        configuration: ListenerConfiguration.SecureUpgrade,
+        addressContinuation: AsyncThrowingStream<NIOCore.SocketAddress, any Error>.Continuation,
+        connectionHandler: Handler
+    ) {
+        let listeningSocketEventLoop = self.eventLoopGroup.any()
+        let listeningSocketExecutor = listeningSocketEventLoop as? any TaskExecutor
 
-        var serverChannels = [(NIOAsyncChannel<EventLoopFuture<NegotiatedChannel>, Never>, ServerQuiescingHelper)]()
-        do {
-            for bindTarget in bindTargets {
-                switch bindTarget.backing {
-                case .hostAndPort(let host, let port):
-                    let serverQuiescingHelper = ServerQuiescingHelper(group: self.eventLoopGroup)
-
-                    let serverChannel = try await bootstrap.serverChannelInitializer { channel in
-                        channel.eventLoop.makeCompletedFuture {
-                            try channel.pipeline.syncOperations.addHandler(
-                                serverQuiescingHelper.makeServerChannelHandler(channel: channel)
-                            )
-
-                            if let maxConnections = self.configuration.maxConnections {
-                                try channel.pipeline.syncOperations.addHandler(
-                                    ConnectionLimitHandler(maxConnections: maxConnections)
-                                )
-                            }
-                        }
-                    }.bind(host: host, port: port) { channel in
-                        self.setupSecureUpgradeConnectionChildChannel(
-                            channel: channel,
-                            supportedHTTPVersions: supportedHTTPVersions,
-                            sslContext: sslContext
-                        )
-                    }
-                    serverChannels.append((serverChannel, serverQuiescingHelper))
+        group.addTask(name: "Secure Upgrade over \(address)", executorPreference: listeningSocketExecutor) {
+            try await self.withTCPChannel(
+                address: address,
+                addressContinuation: addressContinuation,
+                listeningSocketGroup: listeningSocketEventLoop,
+                acceptedConnectionsGroup: self.eventLoopGroup,
+                childChannelInitializer: { channel in
+                    self.setupSecureUpgradeConnection(channel: channel, configuration: configuration)
                 }
+            ) { inbound in
+                try await self.serveSecureUpgrade(connectionStream: inbound, connectionHandler: connectionHandler)
             }
-        } catch {
-            // A later bind failed: close any channels we already bound to avoid leaking sockets.
-            // We await the closes so the sockets are fully released by the time we throw, giving the
-            // caller deterministic semantics: when `serve` throws, all cleanup is done.
-            for (serverChannel, _) in serverChannels {
-                try? await serverChannel.channel.close()
-            }
-            throw error
         }
-
-        try self.addressesBound(serverChannels.map { (serverChannel, _) in serverChannel.channel.localAddress })
-
-        return serverChannels
     }
 
     private func setupHTTP2Connection(
         channel: any Channel,
         configuration: NIOHTTPServerConfiguration.HTTP2
     ) -> EventLoopFuture<
-        (
-            any Channel,
-            NIOHTTP2Handler.AsyncStreamMultiplexer<NIOAsyncChannel<HTTPRequestPart, HTTPResponsePart>>
-        )
+        (any Channel, NIOHTTP2Handler.AsyncStreamMultiplexer<HTTPRequestChannelAndCancellationSignal>)
     > {
         channel.eventLoop.makeCompletedFuture {
             try channel.pipeline.syncOperations.configureAsyncHTTP2Pipeline(
@@ -283,11 +277,11 @@ extension NIOHTTPServer {
                 connectionManagerConfiguration: .init(
                     maxIdleTime: self.configuration.connectionTimeouts.idle.map { TimeAmount($0) },
                     maxAge: nil,
-                    maxGraceTime: configuration.gracefulShutdown.maximumGracefulShutdownDuration
+                    maxGraceTime: self.configuration.gracefulShutdown.maximumGracefulShutdownDuration
                         .map { TimeAmount($0) },
                     keepalive: nil
                 ),
-                http2HandlerConfiguration: .init(httpServerHTTP2Configuration: configuration),
+                http2HandlerConfiguration: .init(configuration),
                 streamInitializer: { http2StreamChannel in
                     http2StreamChannel.eventLoop.makeCompletedFuture {
                         try http2StreamChannel.pipeline.syncOperations
@@ -296,17 +290,29 @@ extension NIOHTTPServer {
                             )
 
                         // Add read header and body timeouts per-stream for HTTP/2
-                        try http2StreamChannel
-                            .pipeline
-                            .syncOperations
-                            .addReadTimeoutHandlers(self.configuration.connectionTimeouts)
+                        try http2StreamChannel.pipeline.syncOperations.addReadTimeoutHandlers(
+                            self.configuration.connectionTimeouts,
+                            expectMultipleRequests: false
+                        )
 
-                        return try NIOAsyncChannel<HTTPRequestPart, HTTPResponsePart>(
-                            wrappingChannelSynchronously: http2StreamChannel,
-                            configuration: .init(
-                                backPressureStrategy: .init(self.configuration.backpressureStrategy),
-                                isOutboundHalfClosureEnabled: true
-                            )
+                        // Reports this stream going inactive, so an in-flight request handler can be
+                        // cancelled. Scoped to the stream rather than the connection: NIO closes the stream
+                        // channel both for a client RST_STREAM and when the connection beneath it dies, so
+                        // the stream sees everything the connection would.
+                        let (clientClosed, clientClosedContinuation) = AsyncStream<Void>.makeStream()
+                        try http2StreamChannel.pipeline.syncOperations.addHandler(
+                            ClientClosedMonitor(clientClosed: clientClosedContinuation)
+                        )
+
+                        return HTTPRequestChannelAndCancellationSignal(
+                            channel: try NIOAsyncChannel<HTTPRequestPart, HTTPResponsePart>(
+                                wrappingChannelSynchronously: http2StreamChannel,
+                                configuration: .init(
+                                    backPressureStrategy: .init(self.configuration.backpressureStrategy),
+                                    isOutboundHalfClosureEnabled: true
+                                )
+                            ),
+                            clientClosed: clientClosed
                         )
                     }
                 }
@@ -317,114 +323,147 @@ extension NIOHTTPServer {
         }
     }
 
-    func setupSecureUpgradeConnectionChildChannel(
+    func setupSecureUpgradeConnection(
         channel: any Channel,
-        supportedHTTPVersions: Set<NIOHTTPServerConfiguration.HTTPVersion>,
-        sslContext: NIOSSLContext
-    ) -> EventLoopFuture<EventLoopFuture<NegotiatedChannel>> {
+        configuration: ListenerConfiguration.SecureUpgrade
+    ) -> EventLoopFuture<EventLoopFuture<NegotiationResult>> {
         channel.eventLoop.makeCompletedFuture {
-            try channel.pipeline.syncOperations.addHandler(
-                self.makeSSLServerHandler(
-                    sslContext,
-                    self.configuration.transportSecurity.customVerificationCallback
-                )
+            let sslHandler = self.makeSSLServerHandler(
+                configuration.sslContext,
+                self.configuration.transportSecurity.customVerificationCallback
             )
-        }.flatMap {
-            channel.eventLoop.makeCompletedFuture {
-                let alpnHandler = self.makeALPNHandler(
-                    channel: channel,
-                    http2Config: supportedHTTPVersions.http2ConfigIfSupported
-                )
+            let alpnHandler = self.makeALPNHandler(channel: channel, http2Config: configuration.http2Configuration)
 
-                do {
-                    try channel.pipeline.syncOperations.addHandler(alpnHandler)
-                } catch {
-                    return channel.eventLoop.makeFailedFuture(error)
+            let isHandshakeLimitEnabled = self.configuration.tcpConnectionLimits.maxConcurrentTLSHandshakes != nil
+
+            do {
+                try channel.pipeline.syncOperations.addHandlers([sslHandler, alpnHandler])
+            } catch {
+                if isHandshakeLimitEnabled {
+                    // A handshake slot was taken when this connection was accepted. Since we failed to set up this
+                    // connection channel, let's release the handshake slot.
+                    channel.parent?.pipeline.fireUserInboundEventTriggered(
+                        ConnectionLimitHandler.TLSHandshakeFinished()
+                    )
                 }
 
-                return alpnHandler.protocolNegotiationResult
+                throw error
             }
+
+            if isHandshakeLimitEnabled {
+                alpnHandler.protocolNegotiationResult.assumeIsolated().whenComplete { _ in
+                    channel.parent?.pipeline.fireUserInboundEventTriggered(
+                        ConnectionLimitHandler.TLSHandshakeFinished()
+                    )
+                }
+            }
+
+            return alpnHandler.protocolNegotiationResult
         }
     }
 
     private func makeALPNHandler(
         channel: any Channel,
         http2Config: NIOHTTPServerConfiguration.HTTP2?
-    ) -> NIOTypedApplicationProtocolNegotiationHandler<NegotiatedChannel> {
-        NIOTypedApplicationProtocolNegotiationHandler<NegotiatedChannel> { result in
+    ) -> NIOTypedApplicationProtocolNegotiationHandler<NegotiationResult> {
+        NIOTypedApplicationProtocolNegotiationHandler<NegotiationResult> { result in
             switch (result, http2Config) {
             case (.negotiated("http/1.1"), _):
                 return self.setupHTTP1_1Connection(
                     channel: channel,
-                    asyncChannelConfiguration: .init(
-                        backPressureStrategy: .init(self.configuration.backpressureStrategy),
-                        isOutboundHalfClosureEnabled: true
-                    ),
                     isSecure: true
-                )
-                .map { .http1_1($0) }
+                ).map { child in
+                    NegotiationResult(
+                        channel: .http1_1(child),
+                        validatedPeerCertificateChain: child.asyncChannel.channel
+                            .extractPeerCertificateChain(logger: self.logger)
+                    )
+                }
 
             case (.negotiated("h2"), .some(let http2Config)):
                 return self.setupHTTP2Connection(
                     channel: channel,
                     configuration: http2Config
-                ).map { .http2($0) }
+                ).map { (channel, streamMultiplexer) in
+                    NegotiationResult(
+                        channel: .http2(channel, streamMultiplexer),
+                        validatedPeerCertificateChain: channel.extractPeerCertificateChain(logger: self.logger)
+                    )
+                }
 
             case (.negotiated, _), (.fallback, _):
                 // The negotiated result was an unsupported protocol, or ALPN negotiation failed / never took place.
-                return channel.close().flatMap { channel.eventLoop.makeFailedFuture(NIOHTTP2Errors.invalidALPNToken()) }
+                channel.close(promise: nil)
+                return channel.eventLoop.makeFailedFuture(NIOHTTP2Errors.invalidALPNToken())
             }
-        }
-    }
-
-    /// Handles an HTTP/2 stream channel, which carries exactly one request per stream.
-    func handleHTTP2StreamChannel<Handler: HTTPServerRequestHandler>(
-        channel: NIOAsyncChannel<HTTPRequestPart, HTTPResponsePart>,
-        handler: Handler,
-        context: ConnectionContext
-    ) async
-    where
-        Handler.RequestContext == RequestContext,
-        Handler.Reader == Reader,
-        Handler.ResponseSender == ResponseSender
-    {
-        do {
-            try await channel
-                .executeThenClose { inbound, outbound in
-                    var iterator = inbound.makeAsyncIterator()
-
-                    guard let httpRequest = try await self.nextRequestHead(from: &iterator) else {
-                        outbound.finish()
-                        return
-                    }
-
-                    _ = try await self.invokeHandler(
-                        request: httpRequest,
-                        iterator: iterator,
-                        outbound: outbound,
-                        handler: handler,
-                        context: context
-                    )
-
-                    // TODO: handle other state scenarios.
-                    // For example, if we didn't finish reading but we wrote back a response, we
-                    // should send a RST_STREAM with NO_ERROR set. If we finished reading but we
-                    // didn't write back a response, then RST_STREAM is also likely appropriate but
-                    // unclear about the error.
-
-                    // Finish the outbound and wait on the close future to make sure all pending
-                    // writes are actually written.
-                    outbound.finish()
-                    try await channel.channel.closeFuture.get()
-                }
-        } catch {
-            self.logger.debug("Error thrown while handling HTTP/2 stream: \(error)")
-            try? await channel.channel.close()
         }
     }
 }
 
-@available(anyAppleOS 26.0, *)
+@available(anyAppleOS 27.0, *)
+extension NIOAsyncChannel where Inbound == HTTPRequestPart, Outbound == HTTPResponsePart {
+    /// - Parameter clientClosed: Yields when the client stops waiting for a response, at which point `body`
+    ///   is cancelled. Paired with the continuation held by this stream's `ClientClosedMonitor`.
+    func withRequest(
+        clientClosed: AsyncStream<Void>,
+        logger: Logger,
+        context: NIOHTTPServer.ConnectionContext,
+        body:
+            @escaping @Sendable (
+                _ request: HTTPRequest,
+                _ requestContext: NIOHTTPServer.RequestContext,
+                _ inboundIterator: consuming sending NIOAsyncChannelInboundStream<HTTPRequestPart>.AsyncIterator,
+                _ outbound: NIOAsyncChannelOutboundWriter<HTTPResponsePart>
+            ) async -> Void
+    ) async {
+        do {
+            try await self.executeThenClose { inbound, outbound in
+                // Racing the whole request against the client going away is what cancels `body` if the
+                // client abandons the exchange. Built inside this closure because the iterator is
+                // non-`Sendable` and cannot cross into a child task. See `ClientClosed.swift`.
+                @Sendable func handleRequest() async throws {
+                    var iterator = inbound.makeAsyncIterator()
+
+                    guard let httpRequest = try await iterator.nextRequestHead(logger: logger) else {
+                        outbound.finish()
+                        return
+                    }
+
+                    let requestContext = NIOHTTPServer.RequestContext(
+                        connectionContext: context,
+                        channel: self.channel
+                    )
+
+                    await body(httpRequest, requestContext, iterator, outbound)
+
+                    // TODO: handle the remaining state scenarios for a handler that returned without throwing.
+                    // For example, if we didn't finish reading but we wrote back a response, we should send a
+                    // RST_STREAM with NO_ERROR set. If we finished reading but we didn't write back a response,
+                    // then RST_STREAM is also likely appropriate but unclear about the error. (A handler that
+                    // throws already resets the stream; see `invokeHandler`.)
+
+                    // Finish the outbound and wait on the close future to make sure all pending writes are
+                    // actually written.
+                    outbound.finish()
+                    try await self.channel.closeFuture.get()
+                }
+
+                try await withCancellationWhenClientCloses(
+                    signalledBy: clientClosed,
+                    operation: handleRequest
+                )
+            }
+        } catch {
+            logger.debug(
+                "Error thrown while handling stream",
+                error: error,
+                metadata: [LoggingKeys.protocol: "\(context.httpVersion)"]
+            )
+        }
+    }
+}
+
+@available(anyAppleOS 27.0, *)
 extension NIOHTTPServer {
     func makeSSLServerHandler(
         _ sslContext: NIOSSLContext,
@@ -451,11 +490,9 @@ extension NIOHTTPServer {
                             return .certificateVerified(.init(.init(nioSSLCerts)))
 
                         case .failed(let error):
-                            self.logger.error(
+                            self.logger.debug(
                                 "Custom certificate verification failed",
-                                metadata: [
-                                    "failure-reason": .string(error.reason)
-                                ]
+                                error: error
                             )
                             return .failed
                         }
@@ -465,5 +502,22 @@ extension NIOHTTPServer {
         } else {
             return NIOSSLServerHandler(context: sslContext)
         }
+    }
+}
+
+extension Channel {
+    func extractPeerCertificateChain(logger: Logger) -> X509.ValidatedCertificateChain? {
+        self.eventLoop.preconditionInEventLoop()
+
+        do {
+            let peerChain = try self.pipeline.syncOperations.nioSSL_peerValidatedCertificateChain()
+            if let peerChain {
+                return .init(uncheckedCertificateChain: try peerChain.map { try Certificate($0) })
+            }
+        } catch {
+            logger.debug("Failed to extract the peer's certificate chain", error: error)
+        }
+
+        return nil
     }
 }

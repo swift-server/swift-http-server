@@ -21,14 +21,16 @@ import NIOHTTPTypes
 import NIOHTTPTypesHTTP1
 import NIOPosix
 import NIOSSL
+import X509
 
-@available(anyAppleOS 26.0, *)
+@available(anyAppleOS 27.0, *)
 extension NIOHTTPServer {
-    /// An HTTP/1.1 connection vended by the accept loop: the async channel and
-    /// the close flag the channel's ``HTTPKeepAliveHandler`` shares with the
-    /// connection context.
+    /// An HTTP/1.1 connection vended by the accept loop: the async channel, the signal that its client has stopped
+    /// waiting for a response, and the close flag the channel's ``HTTPKeepAliveHandler`` shares with the connection
+    /// context.
     struct HTTP1ChildConnection: Sendable {
         let asyncChannel: NIOAsyncChannel<HTTPRequestPart, HTTPResponsePart>
+        let clientClosed: AsyncStream<Void>
         let closeFlag: NIOLockedValueBox<Bool>
     }
 
@@ -38,40 +40,39 @@ extension NIOHTTPServer {
     /// the child tasks and do not affect other connections.
     ///
     /// - Parameters:
-    ///   - serverChannel: The async channel that produces incoming HTTP/1.1 connections.
+    ///   - connectionStream: The stream of incoming HTTP/1.1 connections.
     ///   - connectionHandler: The connection handler invoked for each accepted connection.
     ///
     /// - Throws: If an error occurs while iterating the incoming connection stream.
     func serveInsecureHTTP1_1<Handler: NIOHTTPServerConnectionHandler>(
-        serverChannel: NIOAsyncChannel<HTTP1ChildConnection, Never>,
+        connectionStream: NIOAsyncChannelInboundStream<HTTP1ChildConnection>,
         connectionHandler: Handler
     ) async throws {
-        try await serverChannel.executeThenClose { inbound in
-            // We don't use a `withThrowingDiscardingTaskGroup` here because an error thrown from the body or a child
-            // task would immediately propagate upwards, cancelling all child tasks and bringing down the entire server.
-            // We instead use a non-throwing discarding task group so that errors in the body (e.g. from iterating
-            // `inbound`) must be caught and handled directly.
-            let inboundConnectionIterationError = await withDiscardingTaskGroup { group -> (any Error)? in
-                do {
-                    for try await child in inbound {
-                        group.addTask {
-                            await self.dispatchPlaintextHTTP1_1Connection(
-                                child: child,
-                                connectionHandler: connectionHandler
-                            )
-                        }
+        // We don't use a `withThrowingDiscardingTaskGroup` here because an error thrown from the body or a child
+        // task would immediately propagate upwards, cancelling all child tasks and bringing down the entire server.
+        // We instead use a non-throwing discarding task group so that errors in the body (e.g. from iterating
+        // `inbound`) must be caught and handled directly.
+        let inboundConnectionIterationError = await withDiscardingTaskGroup { group -> (any Error)? in
+            do {
+                for try await child in connectionStream {
+                    let executor = child.asyncChannel.channel.eventLoop as? any TaskExecutor
+                    group.addTask(executorPreference: executor) {
+                        await self.dispatchPlaintextHTTP1_1Connection(
+                            child: child,
+                            connectionHandler: connectionHandler
+                        )
                     }
-
-                    return nil
-                } catch {
-                    return error
                 }
-            }
 
-            if let inboundConnectionIterationError {
-                // The error occurred while iterating the inbound connection stream
-                throw inboundConnectionIterationError
+                return nil
+            } catch {
+                return error
             }
+        }
+
+        if let inboundConnectionIterationError {
+            // The error occurred while iterating the inbound connection stream
+            throw inboundConnectionIterationError
         }
     }
 
@@ -89,126 +90,117 @@ extension NIOHTTPServer {
         do {
             try await child.asyncChannel.executeThenClose { inbound, outbound in
                 let context = NIOHTTPServer.makeHTTP1ConnectionContext(
+                    httpVersion: .plaintextHTTP1_1,
                     requestChannel: child.asyncChannel,
                     closeFlag: child.closeFlag,
-                    peerCertificateChainFuture: nil
+                    validatedPeerCertificateChain: nil
                 )
                 let connection = Connection(
                     server: self,
                     context: context,
-                    httpProtocol: .http1_1(inbound: inbound, outbound: outbound)
+                    httpProtocol: .http1_1(
+                        channel: child.asyncChannel.channel,
+                        inbound: inbound,
+                        outbound: outbound,
+                        clientClosed: child.clientClosed
+                    )
                 )
                 do {
                     try await connectionHandler.handleConnection(connection: connection, context: context)
                 } catch {
                     self.logger.debug(
                         "Error thrown by connection handler",
-                        metadata: ["error": "\(error)"]
+                        error: error
                     )
                 }
             }
         } catch {
             self.logger.debug(
                 "Error tearing down HTTP/1.1 channel",
-                metadata: ["error": "\(error)"]
+                error: error
             )
         }
     }
 
-    func setupHTTP1_1ServerChannels(
-        bindTargets: [NIOHTTPServerConfiguration.BindTarget]
-    ) async throws -> [(
-        NIOAsyncChannel<HTTP1ChildConnection, Never>, ServerQuiescingHelper
-    )] {
-        let bootstrap = ServerBootstrap(group: self.eventLoopGroup)
-            .serverChannelOption(.socketOption(.so_reuseaddr), value: 1)
+    /// Adds a child task to `group` that binds a plaintext HTTP/1.1 listener at `address` and serves connections on it
+    /// until the task is cancelled or the server shuts down gracefully.
+    ///
+    /// - Note: The bind address is yielded to the provided `addressContinuation` immediately after the TCP socket has
+    ///   been bound.
+    func addPlaintextHTTP1_1Listener<Handler: NIOHTTPServerConnectionHandler>(
+        to group: inout ThrowingDiscardingTaskGroup<any Error>,
+        address: NIOCore.SocketAddress,
+        addressContinuation: AsyncThrowingStream<NIOCore.SocketAddress, any Error>.Continuation,
+        connectionHandler: Handler
+    ) {
+        let listeningSocketEventLoop = self.eventLoopGroup.any()
+        let listeningSocketExecutor = listeningSocketEventLoop as? any TaskExecutor
 
-        var serverChannels = [
-            (NIOAsyncChannel<HTTP1ChildConnection, Never>, ServerQuiescingHelper)
-        ]()
-
-        do {
-            for bindTarget in bindTargets {
-                switch bindTarget.backing {
-                case .hostAndPort(let host, let port):
-                    let serverQuiescingHelper = ServerQuiescingHelper(group: self.eventLoopGroup)
-
-                    let serverChannel = try await bootstrap.serverChannelInitializer { channel in
-                        channel.eventLoop.makeCompletedFuture {
-                            try channel.pipeline.syncOperations.addHandler(
-                                serverQuiescingHelper.makeServerChannelHandler(channel: channel)
-                            )
-
-                            if let maxConnections = self.configuration.maxConnections {
-                                try channel.pipeline.syncOperations.addHandler(
-                                    ConnectionLimitHandler(maxConnections: maxConnections)
-                                )
-                            }
-                        }
-                    }.bind(host: host, port: port) { channel in
-                        self.setupHTTP1_1Connection(
-                            channel: channel,
-                            asyncChannelConfiguration: .init(
-                                backPressureStrategy: .init(self.configuration.backpressureStrategy),
-                                isOutboundHalfClosureEnabled: true
-                            ),
-                            isSecure: false
-                        )
-                    }
-                    serverChannels.append((serverChannel, serverQuiescingHelper))
+        group.addTask(name: "Plaintext HTTP/1.1 over \(address)", executorPreference: listeningSocketExecutor) {
+            try await self.withTCPChannel(
+                address: address,
+                addressContinuation: addressContinuation,
+                listeningSocketGroup: listeningSocketEventLoop,
+                acceptedConnectionsGroup: self.eventLoopGroup,
+                childChannelInitializer: { channel in
+                    self.setupHTTP1_1Connection(channel: channel, isSecure: false)
                 }
+            ) { inbound in
+                try await self.serveInsecureHTTP1_1(connectionStream: inbound, connectionHandler: connectionHandler)
             }
-        } catch {
-            // A later bind failed: close any channels we already bound to avoid leaking sockets.
-            // We await the closes so the sockets are fully released by the time we throw, giving the
-            // caller deterministic semantics: when `serve` throws, all cleanup is done.
-            for (serverChannel, _) in serverChannels {
-                try? await serverChannel.channel.close()
-            }
-            throw error
         }
-
-        try self.addressesBound(serverChannels.map { (serverChannel, _) in serverChannel.channel.localAddress })
-
-        return serverChannels
     }
 
-    /// Configures the HTTP/1.1 server pipeline and the keep-alive handler, sharing
-    /// a fresh close flag between the keep-alive handler (which observes it when
-    /// writing the next response head) and the eventually-vended ``HTTP1ChildConnection``.
+    /// Configures the HTTP/1.1 server pipeline and the keep-alive handler, sharing a fresh close flag between the
+    /// keep-alive handler (which observes it when writing the next response head) and the eventually-vended
+    /// ``HTTP1ChildConnection``.
     func setupHTTP1_1Connection(
         channel: any Channel,
-        asyncChannelConfiguration: NIOAsyncChannel<HTTPRequestPart, HTTPResponsePart>.Configuration,
         isSecure: Bool
     ) -> EventLoopFuture<HTTP1ChildConnection> {
         channel.pipeline.configureHTTPServerPipeline().flatMapThrowing {
             let closeFlag = NIOLockedValueBox<Bool>(false)
             try channel.pipeline.syncOperations.addHandler(HTTP1ToHTTPServerCodec(secure: isSecure))
             try channel.pipeline.syncOperations.addHandler(HTTPKeepAliveHandler(closeFlag: closeFlag))
-            try channel
-                .pipeline
-                .syncOperations
-                .addTimeoutHandlers(self.configuration.connectionTimeouts)
-
-            let asyncChannel = try NIOAsyncChannel<HTTPRequestPart, HTTPResponsePart>(
-                wrappingChannelSynchronously: channel,
-                configuration: asyncChannelConfiguration
+            try channel.pipeline.syncOperations.addTimeoutHandlers(
+                self.configuration.connectionTimeouts,
+                expectMultipleRequests: true
             )
-            return HTTP1ChildConnection(asyncChannel: asyncChannel, closeFlag: closeFlag)
+
+            // Reports this connection going inactive, so an in-flight request handler can be cancelled. The
+            // paired stream is returned alongside the channel, for the request loop to race against. Covers the
+            // TLS path too: that reaches here on the same channel after ALPN negotiation.
+            let (clientClosed, clientClosedContinuation) = AsyncStream<Void>.makeStream()
+            try channel.pipeline.syncOperations.addHandler(
+                ClientClosedMonitor(clientClosed: clientClosedContinuation)
+            )
+
+            return HTTP1ChildConnection(
+                asyncChannel: try NIOAsyncChannel<HTTPRequestPart, HTTPResponsePart>(
+                    wrappingChannelSynchronously: channel,
+                    configuration: .init(
+                        backPressureStrategy: .init(self.configuration.backpressureStrategy),
+                        isOutboundHalfClosureEnabled: true
+                    )
+                ),
+                clientClosed: clientClosed,
+                closeFlag: closeFlag
+            )
         }
     }
 
     /// Builds a ``ConnectionContext`` for an HTTP/1.1 request channel.
     static func makeHTTP1ConnectionContext(
+        httpVersion: HTTPVersion,
         requestChannel: NIOAsyncChannel<HTTPRequestPart, HTTPResponsePart>,
         closeFlag: NIOLockedValueBox<Bool>,
-        peerCertificateChainFuture: EventLoopFuture<NIOSSL.ValidatedCertificateChain?>?
+        validatedPeerCertificateChain: X509.ValidatedCertificateChain?
     ) -> ConnectionContext {
         ConnectionContext(
-            httpVersion: .http1_1,
+            httpVersion: httpVersion,
             remoteAddress: try? NIOHTTPServer.SocketAddress(requestChannel.channel.remoteAddress),
             localAddress: try? NIOHTTPServer.SocketAddress(requestChannel.channel.localAddress),
-            peerCertificateChainFuture: peerCertificateChainFuture,
+            validatedPeerCertificateChain: validatedPeerCertificateChain,
             closeBacking: .http1_1(closeFlag: closeFlag)
         )
     }
@@ -226,42 +218,53 @@ extension NIOHTTPServer {
     /// the channel after the response — the next iterator read then returns
     /// `nil`), or an error occurs.
     func handleHTTP1RequestLoop<Handler: HTTPServerRequestHandler>(
+        channel: any Channel,
         inbound: NIOAsyncChannelInboundStream<HTTPRequestPart>,
         outbound: NIOAsyncChannelOutboundWriter<HTTPResponsePart>,
         handler: Handler,
-        context: ConnectionContext
+        context: ConnectionContext,
+        signalledBy clientClosed: AsyncStream<Void>
     ) async
     where
         Handler.RequestContext == RequestContext,
         Handler.Reader == Reader,
         Handler.ResponseSender == ResponseSender
     {
-        do {
-            var iterator = inbound.makeAsyncIterator()
+        @Sendable func runLoop() async throws {
+            var reuseCoordinator = HTTP1ConnectionReuseCoordinator(
+                requestIterator: inbound.makeAsyncIterator(),
+                responseWriter: outbound
+            )
 
             requestLoop: while !Task.isCancelled {
-                guard let httpRequest = try await self.nextRequestHead(from: &iterator) else {
+                guard let httpRequest = try await reuseCoordinator.nextRequestHead(logger: self.logger) else {
                     break requestLoop
                 }
 
+                let requestContext = RequestContext(connectionContext: context, channel: channel)
+
                 guard
-                    let recoveredIterator = try await self.invokeHandler(
+                    await self.invokeHTTP1Handler(
                         request: httpRequest,
-                        iterator: iterator,
-                        outbound: outbound,
-                        handler: handler,
-                        context: context
+                        requestContext: requestContext,
+                        reuseCoordinator: &reuseCoordinator,
+                        handler: handler
                     )
                 else {
                     // Handler did not fully consume the request; cannot continue on this
                     // connection.
                     break requestLoop
                 }
-
-                iterator = recoveredIterator
             }
+        }
+
+        do {
+            try await withCancellationWhenClientCloses(signalledBy: clientClosed, operation: runLoop)
         } catch {
-            self.logger.debug("Error thrown while handling HTTP/1.1 connection", metadata: ["error": "\(error)"])
+            self.logger.debug(
+                "Error thrown while handling HTTP/1.1 connection",
+                error: error
+            )
         }
     }
 }

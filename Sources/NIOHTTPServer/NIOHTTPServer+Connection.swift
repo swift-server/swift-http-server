@@ -16,38 +16,45 @@ import NIOCore
 import NIOHTTP2
 import NIOHTTPTypes
 
-@available(anyAppleOS 26.0, *)
+#if HTTP3
+import NIOHTTP3
+import NIOQUIC
+#endif
+
+@available(anyAppleOS 27.0, *)
 extension NIOHTTPServer {
     /// An active HTTP server connection.
     ///
-    /// A `Connection` is owned by exactly one ``NIOHTTPServerConnectionHandler/handleConnection(connection:context:)``
-    /// invocation. The handler typically passes it to ``handleRequests(handler:)``,
-    /// which runs the request loop until the peer closes the connection, the
-    /// server shuts down, the handler signals close via
-    /// ``ConnectionContext/signalConnectionClose()``, or an error occurs.
+    /// Call ``handleRequests(handler:)-(Handler)`` on the connection to run the request loop, which continues until
+    /// the peer closes the connection, the server shuts down, the handler signals close via
+    /// ``ConnectionContext/signalConnectionClose()``, or an error occurs. Returning without calling
+    /// ``handleRequests(handler:)-(Handler)`` closes the connection and its underlying channel on scope exit.
     ///
-    /// A handler that decides to terminate before any request can simply
-    /// return without calling ``handleRequests(handler:)``: the `Connection`
-    /// is dropped on scope exit and the underlying channel is torn down
-    /// cleanly by the server.
-    ///
-    /// Connection-scoped data is exposed on the accompanying
-    /// ``ConnectionContext`` passed alongside the connection to the handler.
+    /// Connection-scoped data is exposed on the accompanying ``ConnectionContext`` passed alongside the connection.
     public struct Connection: ~Copyable, Sendable {
-        /// Per-protocol state. HTTP/1.1 carries the request-channel's already-running
-        /// inbound stream and outbound writer (the dispatcher owns the channel and
-        /// drives `executeThenClose`, so the writer is finished cleanly even if the
-        /// connection handler returns without calling ``handleRequests(handler:)``).
-        /// HTTP/2 carries the connection channel and stream multiplexer.
+        /// Per-protocol state.
+        ///
+        /// - `http1_1` carries the request channel plus its already-running inbound stream and outbound writer (the
+        ///   dispatcher owns the channel and drives `executeThenClose`, so the writer is finished cleanly even if the
+        ///   connection handler returns without calling ``handleRequests(handler:)``).
+        /// - `http2` carries the connection channel and stream multiplexer.
+        /// - `http3` carries an ``HTTP3ServerConnection``.
         enum HTTPProtocol: Sendable {
             case http1_1(
+                channel: any Channel,
                 inbound: NIOAsyncChannelInboundStream<HTTPRequestPart>,
-                outbound: NIOAsyncChannelOutboundWriter<HTTPResponsePart>
+                outbound: NIOAsyncChannelOutboundWriter<HTTPResponsePart>,
+                clientClosed: AsyncStream<Void>
             )
+
             case http2(
                 connectionChannel: any Channel,
-                multiplexer: NIOHTTP2Handler.AsyncStreamMultiplexer<NIOAsyncChannel<HTTPRequestPart, HTTPResponsePart>>
+                multiplexer: NIOHTTP2Handler.AsyncStreamMultiplexer<HTTPRequestChannelAndCancellationSignal>
             )
+
+            #if HTTP3
+            case http3(connection: HTTP3ServerConnection<NIOHTTPServer.HTTP3Stream>)
+            #endif
         }
 
         let server: NIOHTTPServer
@@ -66,6 +73,12 @@ extension NIOHTTPServer {
         /// loop returns when the peer closes the connection, the server shuts down,
         /// the handler signals close via ``ConnectionContext/signalConnectionClose()``,
         /// or an error occurs.
+        ///
+        /// A handler reports a failure by throwing. The error is not propagated out of this method: it aborts the
+        /// exchange carrying that request on the wire, closing the connection over HTTP/1.1, or resetting the stream
+        /// over HTTP/2 and HTTP/3. Conform the error to ``HTTPServerHTTP2StreamResetErrorConvertible`` and
+        /// ``HTTPServerHTTP3StreamResetErrorConvertible`` as appropriate to choose the protocol error codes; see
+        /// ``NIOHTTPServer/serve(handler:)`` for the full description.
         public consuming func handleRequests<Handler: HTTPServerRequestHandler>(
             handler: Handler
         ) async
@@ -77,13 +90,16 @@ extension NIOHTTPServer {
             let server = self.server
             let context = self.context
             switch self.httpProtocol {
-            case .http1_1(let inbound, let outbound):
+            case .http1_1(let channel, let inbound, let outbound, let clientClosed):
                 await server.handleHTTP1RequestLoop(
+                    channel: channel,
                     inbound: inbound,
                     outbound: outbound,
                     handler: handler,
-                    context: context
+                    context: context,
+                    signalledBy: clientClosed
                 )
+
             case .http2(let connectionChannel, let multiplexer):
                 await server.handleHTTP2Connection(
                     connectionChannel: connectionChannel,
@@ -91,11 +107,19 @@ extension NIOHTTPServer {
                     handler: handler,
                     context: context
                 )
+
+            #if HTTP3
+            case .http3(let connection):
+                await server.handleHTTP3Connection(connection: connection, handler: handler, context: context)
+            #endif
             }
         }
 
         /// Convenience overload accepting a closure instead of a
         /// ``HTTPServerRequestHandler`` conformance.
+        ///
+        /// Throwing from the closure aborts the exchange carrying that request on the wire rather than propagating the
+        /// error; see ``handleRequests(handler:)``.
         ///
         /// ```swift
         /// try await server.serve { connection, context in

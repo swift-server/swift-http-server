@@ -15,17 +15,11 @@
 import NIOCore
 import NIOHTTPTypes
 
-/// A channel handler that closes an HTTP/1.1 connection after a period in which no request is in
-/// flight.
+/// A channel handler that closes a connection after a period in which no request is in flight.
 ///
-/// The timer runs only between requests: it is scheduled when the channel becomes active and
-/// after each response `.end` is written. It is cancelled when an inbound request `.head` is
-/// observed. While a request is being processed, request-level timeouts (see
-/// ``RequestTimeoutHandler``) are responsible for protecting the server.
-///
-/// This handler is used on the per-connection channel for HTTP/1.1 only. For HTTP/2, idle
-/// behaviour is delegated to `NIOHTTP2ServerConnectionManagementHandler`'s `maxIdleTime`, which
-/// already understands stream lifecycle.
+/// The timer runs only between requests: it is scheduled when the channel becomes active and after each response `.end`
+/// is written. It is cancelled when an inbound request `.head` is observed. While a request is being processed,
+/// request-level timeouts (see ``RequestTimeoutHandler``) are responsible for protecting the server.
 final class ConnectionIdleTimeoutHandler: ChannelDuplexHandler, RemovableChannelHandler {
     typealias InboundIn = HTTPRequestPart
     typealias InboundOut = HTTPRequestPart
@@ -33,7 +27,7 @@ final class ConnectionIdleTimeoutHandler: ChannelDuplexHandler, RemovableChannel
     typealias OutboundOut = HTTPResponsePart
 
     private let timeout: TimeAmount
-    private var scheduledTimeout: Scheduled<Void>?
+    private var scheduledTimeout: NIOScheduledCallback?
 
     init(timeout: TimeAmount) {
         self.timeout = timeout
@@ -80,9 +74,11 @@ final class ConnectionIdleTimeoutHandler: ChannelDuplexHandler, RemovableChannel
 
     private func scheduleTimeout(context: ChannelHandlerContext) {
         self.scheduledTimeout?.cancel()
-        self.scheduledTimeout = context.eventLoop.assumeIsolated().scheduleTask(in: self.timeout) {
-            context.close(promise: nil)
-        }
+        // Scheduling only fails if the event loop is shutting down, in which case the channel is closed anyway.
+        self.scheduledTimeout = try? context.eventLoop.assumeIsolated().scheduleCallback(
+            in: self.timeout,
+            handler: ChannelCloseHandler(context: context)
+        )
     }
 }
 
@@ -90,24 +86,42 @@ final class ConnectionIdleTimeoutHandler: ChannelDuplexHandler, RemovableChannel
 ///
 /// State machine:
 /// - On channel active, a header timeout is scheduled (if configured).
-/// - When `.head` is received, the header timeout is cancelled and a body timeout is scheduled
-///   (if configured).
-/// - When `.end` is received, the body timeout is cancelled and the header timeout is rescheduled
-///   so that the next request on a keep-alive connection is also protected. (For HTTP/2 streams
-///   this is a no-op in practice: each stream sees only one request and is closed shortly after
-///   `.end`.)
+/// - When `.head` is received, the header timeout is cancelled and a body timeout is scheduled (if configured).
+/// - When `.end` is received, the body timeout is cancelled.
+/// - For HTTP/1.1, once the request `.end` has been received and the response `.end` has been written, the header
+///   timeout is rescheduled so that the next request on a keep-alive connection is also protected. Waiting for the
+///   response to complete ensures that long-running responses (e.g. Server-Sent Events) are not closed by the header
+///   timeout while they are still being written.
 ///
 /// If either timeout fires, the connection is closed.
-final class RequestTimeoutHandler: ChannelInboundHandler, RemovableChannelHandler {
+final class RequestTimeoutHandler: ChannelDuplexHandler, RemovableChannelHandler {
     typealias InboundIn = HTTPRequestPart
+    typealias InboundOut = HTTPRequestPart
+    typealias OutboundIn = HTTPResponsePart
+    typealias OutboundOut = HTTPResponsePart
 
     private let readHeaderTimeout: TimeAmount?
     private let readBodyTimeout: TimeAmount?
-    private var scheduledTimeout: Scheduled<Void>?
+    private var scheduledTimeout: NIOScheduledCallback?
 
-    init(readHeaderTimeout: TimeAmount?, readBodyTimeout: TimeAmount?) {
+    private let expectMultipleRequests: Bool
+
+    /// Whether the `.end` of the current request has been received.
+    private var requestEnded = false
+    /// Whether the `.end` of the current response has been written.
+    private var responseEnded = false
+
+    /// - Parameters:
+    ///   - readHeaderTimeout: How long to wait for a request head to arrive before closing the channel. Pass `nil` to
+    ///     not enforce a request header timeout.
+    ///   - readBodyTimeout: How long to wait for a request body to complete (once the head has arrived) before closing
+    ///     the channel. Pass `nil` to not enforce a request body timeout.
+    ///   - expectMultipleRequests: Whether the channel can receive more than one request. Pass `true` for an HTTP/1.1
+    ///     connection channel (for keep-alive), or `false` for an HTTP/2 or HTTP/3 stream channel.
+    init(readHeaderTimeout: TimeAmount?, readBodyTimeout: TimeAmount?, expectMultipleRequests: Bool) {
         self.readHeaderTimeout = readHeaderTimeout
         self.readBodyTimeout = readBodyTimeout
+        self.expectMultipleRequests = expectMultipleRequests
     }
 
     func handlerAdded(context: ChannelHandlerContext) {
@@ -130,6 +144,8 @@ final class RequestTimeoutHandler: ChannelInboundHandler, RemovableChannelHandle
         case .head:
             self.scheduledTimeout?.cancel()
             self.scheduledTimeout = nil
+            self.requestEnded = false
+            self.responseEnded = false
             if let readBodyTimeout {
                 self.scheduleTimeout(readBodyTimeout, context: context)
             }
@@ -138,12 +154,18 @@ final class RequestTimeoutHandler: ChannelInboundHandler, RemovableChannelHandle
         case .end:
             self.scheduledTimeout?.cancel()
             self.scheduledTimeout = nil
-            // Re-arm the header timer so the next request on this connection is also protected.
-            if let readHeaderTimeout {
-                self.scheduleTimeout(readHeaderTimeout, context: context)
-            }
+            self.requestEnded = true
+            self.rescheduleHeaderTimeoutIfRequestCompleted(context: context)
         }
         context.fireChannelRead(data)
+    }
+
+    func write(context: ChannelHandlerContext, data: NIOAny, promise: EventLoopPromise<Void>?) {
+        context.write(data, promise: promise)
+        if case .end = self.unwrapOutboundIn(data) {
+            self.responseEnded = true
+            self.rescheduleHeaderTimeoutIfRequestCompleted(context: context)
+        }
     }
 
     func handlerRemoved(context: ChannelHandlerContext) {
@@ -157,9 +179,33 @@ final class RequestTimeoutHandler: ChannelInboundHandler, RemovableChannelHandle
         }
     }
 
-    private func scheduleTimeout(_ timeout: TimeAmount, context: ChannelHandlerContext) {
-        self.scheduledTimeout = context.eventLoop.assumeIsolated().scheduleTask(in: timeout) {
-            context.close(promise: nil)
+    /// Re-arms the header timer once both the request and the response are complete, so the next request on this
+    /// connection is also protected. While the response is still being written, the connection is not waiting for a
+    /// new request head.
+    private func rescheduleHeaderTimeoutIfRequestCompleted(context: ChannelHandlerContext) {
+        guard self.expectMultipleRequests, self.requestEnded, self.responseEnded else {
+            return
         }
+        self.requestEnded = false
+        self.responseEnded = false
+        self.scheduleHeaderTimeoutIfNeeded(context: context)
+    }
+
+    private func scheduleTimeout(_ timeout: TimeAmount, context: ChannelHandlerContext) {
+        self.scheduledTimeout?.cancel()
+        // Scheduling only fails if the event loop is shutting down, in which case the channel is closed anyway.
+        self.scheduledTimeout = try? context.eventLoop.assumeIsolated().scheduleCallback(
+            in: timeout,
+            handler: ChannelCloseHandler(context: context)
+        )
+    }
+}
+
+/// Closes the channel when a timeout scheduled by ``ConnectionIdleTimeoutHandler`` or ``RequestTimeoutHandler`` fires.
+private struct ChannelCloseHandler: NIOScheduledCallbackHandler {
+    let context: ChannelHandlerContext
+
+    func handleScheduledCallback(eventLoop: some EventLoop) {
+        self.context.close(promise: nil)
     }
 }

@@ -17,11 +17,10 @@ import NIOHTTP2
 import NIOHTTPTypes
 import NIOPosix
 import NIOSSL
-import X509
 
 @testable import NIOHTTPServer
 
-@available(anyAppleOS 26.0, *)
+@available(anyAppleOS 27.0, *)
 /// Provides a HTTP client with ALPN negotiation.
 extension Channel {
     /// Adds a ``NIOSSLClientHandler`` configured with the provided `TLSConfiguration` to the pipeline.
@@ -33,8 +32,12 @@ extension Channel {
         }
     }
 
-    /// Adds an ALPN handler (configured with both HTTP/1.1 and HTTP/2 channel initializers) to the pipeline.
-    func configureTestSecureUpgradeClientPipeline() -> EventLoopFuture<
+    /// Adds an ALPN handler (configured with both HTTP/1.1 and HTTP/2 channel initializers) to the pipeline. Once a
+    /// protocol is negotiated, `additionalConnectionChannelInitializer` is optionally called after the protocol's
+    /// handlers are added.
+    func configureTestSecureUpgradeClientPipeline(
+        additionalConnectionChannelInitializer: (@Sendable (any Channel) throws -> Void)? = nil
+    ) -> EventLoopFuture<
         EventLoopFuture<
             NIONegotiatedHTTPVersion<
                 NIOAsyncChannel<HTTPResponsePart, HTTPRequestPart>,
@@ -44,84 +47,44 @@ extension Channel {
     > {
         self.configureHTTP2AsyncSecureUpgrade(
             http1ConnectionInitializer: { channel in
-                channel.configureTestHTTP1ClientPipeline()
+                channel.configureTestHTTP1ClientPipeline(
+                    additionalConnectionChannelInitializer: additionalConnectionChannelInitializer
+                )
             },
             http2ConnectionInitializer: { channel in
                 channel.configureAsyncHTTP2Pipeline(mode: .client) { $0.eventLoop.makeSucceededFuture($0) }
+                    .flatMapThrowing { multiplexer in
+                        try additionalConnectionChannelInitializer?(channel)
+                        return multiplexer
+                    }
             }
         )
     }
 }
 
-@available(anyAppleOS 26.0, *)
+@available(anyAppleOS 27.0, *)
 extension ClientBootstrap {
     /// Connects the client to the specified address using the provided TLS configuration.
     func connectToTestSecureUpgradeHTTPServer(
         at serverAddress: NIOHTTPServer.SocketAddress,
-        tlsConfig: TLSConfiguration
-    ) async throws -> NegotiatedClientConnection {
-        let clientNegotiatedChannel = try await self.connect(
+        tlsConfig: TLSConfiguration,
+        additionalConnectionChannelInitializer: (@Sendable (any Channel) throws -> Void)? = nil
+    ) async throws -> TestClientConnection {
+        let (connectionChannel, alpnResultFuture) = try await self.connect(
             to: try .init(ipAddress: serverAddress.host, port: serverAddress.port)
         ) { channel in
             channel.configureTestClientSSLPipeline(tlsConfig: tlsConfig).flatMap {
-                channel.configureTestSecureUpgradeClientPipeline()
+                channel.configureTestSecureUpgradeClientPipeline(
+                    additionalConnectionChannelInitializer: additionalConnectionChannelInitializer
+                ).map { alpnResultFuture in
+                    (channel, alpnResultFuture)
+                }
             }
-        }.get()
-
-        switch clientNegotiatedChannel {
-        case .http1_1(let http1Channel):
-            return .http1(http1Channel)
-
-        case .http2(let http2Channel):
-            return .http2(.init(http2StreamMultiplexer: http2Channel))
         }
-    }
 
-    /// Creates and connects a TLS-enabled client to the specified address.
-    func connectToTestSecureUpgradeHTTPServer(
-        at serverAddress: NIOHTTPServer.SocketAddress,
-        trustRoots: [Certificate],
-        applicationProtocol: String
-    ) async throws -> NegotiatedClientConnection {
-        let tlsConfig = try TLSConfiguration.makeTestClientConfiguration(
-            testTrustRoots: trustRoots,
-            applicationProtocol: applicationProtocol
+        return try await TestClientConnection(
+            alpnNegotiationResult: try await alpnResultFuture.get(),
+            connectionChannel: connectionChannel
         )
-
-        return try await self.connectToTestSecureUpgradeHTTPServer(at: serverAddress, tlsConfig: tlsConfig)
-    }
-
-    /// Exactly like ``connectToTestSecureUpgradeHTTPServerOverMTLS(at:trustRoots:applicationProtocol:)`` but over mTLS
-    /// instead.
-    func connectToTestSecureUpgradeHTTPServerOverMTLS(
-        at serverAddress: NIOHTTPServer.SocketAddress,
-        clientChain: ChainPrivateKeyPair,
-        trustRoots: [Certificate],
-        applicationProtocol: String
-    ) async throws -> NegotiatedClientConnection {
-        var mTLSConfig = try TLSConfiguration.makeTestClientConfiguration(
-            testTrustRoots: trustRoots,
-            applicationProtocol: applicationProtocol
-        )
-        mTLSConfig.certificateChain = [try NIOSSLCertificateSource(clientChain.leaf)]
-        mTLSConfig.privateKey = .privateKey(try .init(clientChain.privateKey))
-
-        return try await self.connectToTestSecureUpgradeHTTPServer(at: serverAddress, tlsConfig: mTLSConfig)
-    }
-}
-
-extension TLSConfiguration {
-    /// Valid `applicationProtocol` values are `"http/1.1"` (forces HTTP/1.1), `"h2"` (forces HTTP/2), or a
-    /// comma-separated combination of both in order of preference, e.g. `"http/1.1, h2"`.
-    static func makeTestClientConfiguration(
-        testTrustRoots: [Certificate],
-        applicationProtocol: String
-    ) throws -> TLSConfiguration {
-        var clientTLSConfig = TLSConfiguration.makeClientConfiguration()
-        clientTLSConfig.trustRoots = .certificates(try testTrustRoots.map { try NIOSSLCertificate($0) })
-        clientTLSConfig.certificateVerification = .noHostnameVerification
-        clientTLSConfig.applicationProtocols = [applicationProtocol]
-
-        return clientTLSConfig
     }
 }

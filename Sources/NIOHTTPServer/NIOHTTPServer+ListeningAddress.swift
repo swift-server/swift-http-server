@@ -35,9 +35,9 @@ enum ListeningAddressError: CustomStringConvertible, Error {
     }
 }
 
-@available(anyAppleOS 26.0, *)
+@available(anyAppleOS 27.0, *)
 extension NIOHTTPServer {
-    func addressesBound(_ addresses: [NIOCore.SocketAddress?]) throws {
+    func addressesBound(_ addresses: [NIOCore.SocketAddress?]) {
         switch self.listeningAddressState.withLockedValue({ $0.addressesBound(addresses) }) {
         case .succeedPromise(let promise, let boundAddresses):
             promise.succeed(boundAddresses)
@@ -63,7 +63,7 @@ extension NIOHTTPServer {
     }
 }
 
-@available(anyAppleOS 26.0, *)
+@available(anyAppleOS 27.0, *)
 extension NIOHTTPServer {
     enum State {
         case idle(EventLoopPromise<[SocketAddress]>)
@@ -131,7 +131,7 @@ extension NIOHTTPServer {
     }
 }
 
-@available(anyAppleOS 26.0, *)
+@available(anyAppleOS 27.0, *)
 extension NIOHTTPServer.SocketAddress {
     init(_ address: NIOCore.SocketAddress?) throws(ListeningAddressError) {
         guard let address, let port = address.port else {
@@ -141,8 +141,30 @@ extension NIOHTTPServer.SocketAddress {
         switch address {
         case .v4(let ipv4Address):
             self.init(base: .ipv4(.init(host: ipv4Address.host, port: port)))
+
         case .v6(let ipv6Address):
             self.init(base: .ipv6(.init(host: ipv6Address.host, port: port)))
+
+        case .unixDomainSocket:
+            throw ListeningAddressError.unsupportedAddressType
+        }
+    }
+}
+
+@available(anyAppleOS 27.0, *)
+extension NIOHTTPServerConfiguration.BindTarget {
+    init(_ address: NIOCore.SocketAddress?) throws(ListeningAddressError) {
+        guard let address, let port = address.port else {
+            throw ListeningAddressError.addressOrPortNotAvailable
+        }
+
+        switch address {
+        case .v4(let ipv4Address):
+            self.init(backing: .hostAndPort(host: ipv4Address.host, port: port))
+
+        case .v6(let ipv6Address):
+            self.init(backing: .hostAndPort(host: ipv6Address.host, port: port))
+
         case .unixDomainSocket:
             throw ListeningAddressError.unsupportedAddressType
         }

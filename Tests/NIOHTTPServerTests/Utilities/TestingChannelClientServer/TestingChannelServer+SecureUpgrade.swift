@@ -23,7 +23,7 @@ import X509
 @testable import NIOHTTPServer
 
 /// Like ``TestingChannelHTTP1Server``, but for Secure Upgrade.
-@available(anyAppleOS 26.0, *)
+@available(anyAppleOS 27.0, *)
 struct TestingChannelSecureUpgradeServer {
     let server: NIOHTTPServer
     let serverTestChannel: NIOAsyncTestingChannel
@@ -61,6 +61,8 @@ struct TestingChannelSecureUpgradeServer {
                 try await server.serveSecureUpgradeWithTestChannel(testChannel: serverTestChannel, handler: handler)
             }
 
+            _ = try await server.listeningAddresses
+
             // Execute the provided closure.
             try await body(Self(server: server, serverTestChannel: serverTestChannel))
 
@@ -72,22 +74,23 @@ struct TestingChannelSecureUpgradeServer {
     /// with the negotiated ALPN result as an argument.
     func withConnectedClient(
         clientTLSConfig: TLSConfiguration,
-        body: (_ negotiatedConnectionChannel: NegotiatedClientConnection) async throws -> Void
+        body: (_ negotiatedConnectionChannel: TestClientConnection) async throws -> Void
     ) async throws {
         // Create a connection channel: we will write this to the server channel to simulate an incoming connection.
         let serverTestConnectionChannel = try await NIOAsyncTestingChannel.createActiveChannel()
 
-        let sslContext = try NIOSSLContext.makeServerContext(
-            transportSecurity: self.server.configuration.transportSecurity,
-            alpnIdentifiers: self.server.configuration.supportedHTTPVersions.alpnIdentifiers
-        )
+        guard let sslContext = self.server.configuration.sslContext else {
+            throw NIOHTTPServerConfigurationError.incompatibleTransportSecurity
+        }
 
         // Set up the required channel handlers on `serverTestConnectionChannel`
         let negotiatedServerConnectionFuture = try await serverTestConnectionChannel.eventLoop.flatSubmit {
-            self.server.setupSecureUpgradeConnectionChildChannel(
+            self.server.setupSecureUpgradeConnection(
                 channel: serverTestConnectionChannel,
-                supportedHTTPVersions: self.server.configuration.supportedHTTPVersions,
-                sslContext: sslContext
+                configuration: .init(
+                    sslContext: sslContext,
+                    http2Configuration: self.server.configuration.supportedHTTPVersions.http2ConfigIfSupported
+                )
             )
         }.get()
 
@@ -105,7 +108,12 @@ struct TestingChannelSecureUpgradeServer {
             // We must forward all client outbound writes to the server and vice-versa.
             group.addTask { try await clientTestingChannel.glueTo(serverTestConnectionChannel) }
 
-            try await body(.init(negotiationResult: try await clientNegotiatedConnectionFuture.get()))
+            try await body(
+                .init(
+                    alpnNegotiationResult: try await clientNegotiatedConnectionFuture.get(),
+                    connectionChannel: clientTestingChannel
+                )
+            )
 
             try await serverTestConnectionChannel.close()
         }

@@ -31,6 +31,11 @@ import SwiftASN1
 import Synchronization
 import X509
 
+#if HTTP3
+import NIOQUIC
+import NIOHTTP3
+#endif
+
 /// A generic HTTP server that can handle incoming HTTP requests.
 ///
 /// `NIOHTTPServer` provides a high-level interface for creating HTTP servers with support for:
@@ -45,7 +50,6 @@ import X509
 ///
 /// ```swift
 /// let server = NIOHTTPServer(
-///     logger: logger,
 ///     configuration: try .init(
 ///         bindTarget: .hostAndPort(host: "localhost", port: 8080),
 ///         supportedHTTPVersions: [.http1_1],
@@ -61,7 +65,10 @@ import X509
 ///     )
 /// }
 /// ```
-@available(anyAppleOS 26.0, *)
+///
+/// A request handler reports failure by throwing, which aborts that request's exchange on the wire rather than
+/// propagating an error to the caller. See ``serve(handler:)`` and ``HTTPServerHTTP2StreamResetErrorConvertible``.
+@available(anyAppleOS 27.0, *)
 public struct NIOHTTPServer: HTTPServer {
     let logger: Logger
     let configuration: NIOHTTPServerConfiguration
@@ -80,7 +87,7 @@ public struct NIOHTTPServer: HTTPServer {
     ///   - logger: A logger instance for recording server events and debugging information.
     ///   - configuration: The server configuration including bind target and TLS settings.
     public init(
-        logger: Logger,
+        logger: Logger = .current,
         configuration: NIOHTTPServerConfiguration,
     ) {
         self.logger = logger
@@ -101,10 +108,45 @@ public struct NIOHTTPServer: HTTPServer {
     ///
     /// The server treats its set of listening addresses as a single unit. If an unrecoverable error occurs on any of
     /// the listening channels, the server stops listening on **all** remaining addresses and this method returns. After
-    /// that point, ``listeningAddresses`` will throw ``ListeningAddressError/serverClosed``.
+    /// that point, ``listeningAddresses`` will throw `ListeningAddressError/serverClosed`.
     ///
     /// - Parameter handler: A ``HTTPServerRequestHandler`` implementation that processes incoming HTTP
     ///   requests. The handler receives each request along with a body reader and response sender function.
+    ///
+    /// ## Failing a request
+    ///
+    /// A handler reports a failure by throwing from its `handle(request:requestContext:reader:responseSender:)` method.
+    /// The thrown error is never surfaced back to the caller of this method: it aborts the exchange that carries the request:
+    ///
+    /// - Over HTTP/1.1 there is no stream to reset, so the connection is closed. If the handler had not yet sent a
+    ///   response head, the server sends `500 Internal Server Error` carrying `Connection: close` first; if a response
+    ///   was already in flight it is abandoned, and the client observes a truncated response.
+    /// - Over HTTP/2, the stream is reset with a `RST_STREAM` frame.
+    /// - Over HTTP/3, the stream is reset with a QUIC `RESET_STREAM` frame, and a `STOP_SENDING` frame asks the client
+    ///   to stop sending the request body.
+    ///
+    /// Conform the thrown error to ``HTTPServerHTTP2StreamResetErrorConvertible`` or ``HTTPServerHTTP3StreamResetErrorConvertible`` to
+    /// choose the protocol error codes that are sent. An error that describes neither resets the stream with the
+    /// internal error code of the protocol in use.
+    ///
+    /// Throwing after the response has been concluded aborts nothing: a complete response is never retracted, so the
+    /// only consequence is that the connection is not reused.
+    ///
+    /// ## Cancellation when the exchange ends
+    ///
+    /// The task running a handler is cancelled if the stream or connection carrying its request ends before the handler returns,
+    /// so a handler awaiting work nobody will read stops instead of running to completion. Handlers that hold
+    /// resources or drive requests of their own should therefore honour cancellation.
+    ///
+    /// What counts as the exchange ending depends on the protocol:
+    ///
+    /// - Over HTTP/1.1, the connection closing.
+    /// - Over HTTP/2, the stream closing, whether from the client's `RST_STREAM` or from the connection beneath it
+    ///   going away.
+    /// - Over HTTP/3, the connection closing, or receiving **both** `STOP_SENDING` and `RESET_STREAM` while it is still
+    ///   open. Either frame on its own leaves one direction of the exchange alive, so neither is treated as the end
+    ///   of it; a `STOP_SENDING` that arrives after the request has been fully received is the exception, because
+    ///   nothing remains open in either direction and the stream closes.
     ///
     /// ## Example
     ///
@@ -156,24 +198,82 @@ public struct NIOHTTPServer: HTTPServer {
     /// - Parameter connectionHandler: An ``NIOHTTPServerConnectionHandler``
     ///   implementation that drives the request loop on each accepted
     ///   connection.
-    public func serve<Handler: NIOHTTPServerConnectionHandler>(
-        connectionHandler: Handler
-    ) async throws {
+    public func serve<Handler: NIOHTTPServerConnectionHandler>(connectionHandler: Handler) async throws {
         // Ensure the listening address promise is always completed on the way out, regardless of whether
         // binding succeeded, the serve loop returned normally, or an error propagated.
         defer { self.finishListeningAddressPromise() }
 
-        let serverChannels = try await self.makeServerChannels()
+        try await withThrowingDiscardingTaskGroup { group in
+            let listenerConfiguration = self.configuration.makeListenerConfiguration()
 
-        return try await withTaskCancellationHandler {
-            try await withGracefulShutdownHandler {
-                try await self._serve(serverChannels: serverChannels, connectionHandler: connectionHandler)
-            } onGracefulShutdown: {
-                self.beginGracefulShutdown(serverChannels: serverChannels)
+            let (addressStream, addressContinuation) = AsyncThrowingStream.makeStream(of: NIOCore.SocketAddress.self)
+            var addressStreamIterator = addressStream.makeAsyncIterator()
+
+            var boundAddresses = [NIOCore.SocketAddress]()
+
+            for bindTarget in self.configuration.bindTargets {
+                let resolvedAddress: NIOCore.SocketAddress
+
+                switch listenerConfiguration {
+                case .plaintextHTTP1_1:
+                    self.addPlaintextHTTP1_1Listener(
+                        to: &group,
+                        address: try NIOCore.SocketAddress(bindTarget: bindTarget),
+                        addressContinuation: addressContinuation,
+                        connectionHandler: connectionHandler
+                    )
+
+                    resolvedAddress = try await self.nextBoundAddress(from: &addressStreamIterator)
+
+                case .secureUpgrade(let configuration):
+                    self.addSecureUpgradeListener(
+                        to: &group,
+                        address: try NIOCore.SocketAddress(bindTarget: bindTarget),
+                        configuration: configuration,
+                        addressContinuation: addressContinuation,
+                        connectionHandler: connectionHandler
+                    )
+
+                    resolvedAddress = try await self.nextBoundAddress(from: &addressStreamIterator)
+
+                #if HTTP3
+                case .http3(let configuration):
+                    resolvedAddress = try await self.addHTTP3Listeners(
+                        to: &group,
+                        address: try NIOCore.SocketAddress(bindTarget: bindTarget),
+                        configuration: configuration,
+                        addressContinuation: addressContinuation,
+                        addressStreamIterator: &addressStreamIterator,
+                        connectionHandler: connectionHandler
+                    )
+
+                case .secureUpgradeAndHTTP3(let secureUpgradeConfiguration, let http3Configuration):
+                    self.addSecureUpgradeListener(
+                        to: &group,
+                        address: try NIOCore.SocketAddress(bindTarget: bindTarget),
+                        configuration: secureUpgradeConfiguration,
+                        addressContinuation: addressContinuation,
+                        connectionHandler: connectionHandler
+                    )
+
+                    // Wait for the address the TCP channel bound to, and use the same address to bind the UDP channels.
+                    resolvedAddress = try await self.nextBoundAddress(from: &addressStreamIterator)
+
+                    _ = try await self.addHTTP3Listeners(
+                        to: &group,
+                        address: resolvedAddress,
+                        configuration: http3Configuration,
+                        addressContinuation: addressContinuation,
+                        addressStreamIterator: &addressStreamIterator,
+                        connectionHandler: connectionHandler
+                    )
+                #endif  // HTTP3
+                }
+
+                boundAddresses.append(resolvedAddress)
             }
-        } onCancel: {
-            // Forcefully close down the server channels
-            self.close(serverChannels: serverChannels)
+
+            self.addressesBound(boundAddresses)
         }
     }
 
@@ -203,134 +303,161 @@ public struct NIOHTTPServer: HTTPServer {
         )
     }
 
-    /// Creates and returns server channels based on the configured transport security.
-    private func makeServerChannels() async throws -> [ServerChannel] {
-        switch self.configuration.transportSecurity.backing {
-        case .plaintext:
-            return try await self.setupHTTP1_1ServerChannels(bindTargets: self.configuration.bindTargets)
-                .map { channel, quiescingHelper in
-                    .plaintextHTTP1_1(channel: channel, quiescingHelper: quiescingHelper)
-                }
-
-        case .tls, .mTLS:
-            return try await self.setupSecureUpgradeServerChannels(
-                bindTargets: self.configuration.bindTargets,
-                supportedHTTPVersions: self.configuration.supportedHTTPVersions,
-                sslContext: .makeServerContext(
-                    transportSecurity: self.configuration.transportSecurity,
-                    alpnIdentifiers: self.configuration.supportedHTTPVersions.alpnIdentifiers
-                ),
-            ).map { channel, quiescingHelper in
-                .secureUpgrade(channel: channel, quiescingHelper: quiescingHelper)
-            }
-        }
-    }
-
-    private func _serve<Handler: NIOHTTPServerConnectionHandler>(
-        serverChannels: [ServerChannel],
-        connectionHandler: Handler
-    ) async throws {
-        try await withThrowingTaskGroup(of: Void.self) { group in
-            for serverChannel in serverChannels {
-                group.addTask {
-                    switch serverChannel {
-                    case .plaintextHTTP1_1(let http1Channel, _):
-                        try await self.serveInsecureHTTP1_1(
-                            serverChannel: http1Channel,
-                            connectionHandler: connectionHandler
-                        )
-
-                    case .secureUpgrade(let secureUpgradeChannel, _):
-                        try await self.serveSecureUpgrade(
-                            serverChannel: secureUpgradeChannel,
-                            connectionHandler: connectionHandler
-                        )
-                    }
-                }
-            }
-
-            // If an error occurs in any channel, bring down all other channels too and propagate the error.
-            do {
-                for try await _ in group {}
-            } catch {
-                // Propagate the error. This will cancel the entire group.
-                throw error
-            }
-        }
-    }
-
-    /// Reads the next request head from the iterator. Returns `nil` if the connection is done or
-    /// an unexpected part is received.
+    /// Shared core: invokes the request handler with the reader and response sender.
     ///
-    /// Skips over leftover `.body` and `.end` parts from a previous request that the
-    /// handler didn't fully consume. The ``HTTPKeepAliveHandler`` separately ensures that connections are closed (with
-    /// `Connection: close`) when the server responds before the request `.end` arrives, preventing unbounded leftover state.
-    func nextRequestHead(
-        from iterator: inout NIOAsyncChannelInboundStream<HTTPRequestPart>.AsyncIterator
-    ) async throws -> HTTPRequest? {
-        while true {
-            switch try await iterator.next(isolation: #isolation) {
-            case .head(let request):
-                return request
-            case .body, .end:
-                // Leftover parts from a previous request. Skip and look for the next head.
-                continue
-            case .none:
-                self.logger.trace("No more request parts on connection")
-                return nil
-            }
-        }
-    }
-
-    /// Shared core: invokes the request handler with the appropriate reader/writer state.
-    /// Returns the recovered iterator if the request was fully consumed (for HTTP/1.1 reuse),
-    /// or `nil` if the request could not be fully consumed.
-    func invokeHandler<Handler: HTTPServerRequestHandler>(
+    /// - Parameters:
+    ///   - exchangeState: The state shared by `requestReader` and `responseSender`.
+    /// - Returns: `true` if the handler returned without throwing and concluded the response; `false` otherwise.
+    private func invokeHandler<Handler: HTTPServerRequestHandler>(
         request: HTTPRequest,
-        iterator: consuming sending NIOAsyncChannelInboundStream<HTTPRequestPart>.AsyncIterator,
-        outbound: NIOAsyncChannelOutboundWriter<HTTPResponsePart>,
-        handler: Handler,
-        context: ConnectionContext
-    ) async throws -> NIOAsyncChannelInboundStream<HTTPRequestPart>.AsyncIterator?
+        requestContext: RequestContext,
+        exchangeState: ExchangeState,
+        requestReader: consuming sending Reader,
+        responseSender: consuming sending ResponseSender,
+        handler: Handler
+    ) async -> Bool
     where
         Handler.RequestContext == RequestContext,
         Handler.Reader == Reader,
         Handler.ResponseSender == ResponseSender
     {
-        let readerState = Reader.ReaderState(iterator: iterator)
-        let writerState = ResponseSender.WriterState()
-
         do {
+            // Cancellation when the exchange ends is not handled here: what can end belongs to the
+            // channel, not to this request, so the race lives at the level that owns the channel —
+            // `handleHTTP1RequestLoop` and `handleStreamChannel`. See `ClientClosed.swift`.
             try await handler.handle(
                 request: request,
-                requestContext: RequestContext(connectionContext: context),
-                reader: Reader(
-                    readerState: readerState
-                ),
-                responseSender: ResponseSender(writer: outbound, writerState: writerState)
+                requestContext: requestContext,
+                reader: requestReader,
+                responseSender: responseSender
             )
         } catch {
-            logger.error("Error thrown while handling request: \(error)")
-            if !readerState.wrapped.withLock({ $0.finishedReading }) {
-                logger.error("Did not finish reading but error thrown.")
+            // A throwing handler signals that the exchange failed. The error is deliberately not propagated to any
+            // caller: it exists to drive the wire, aborting the exchange with protocol error codes the error can
+            // choose by conforming to `HTTPServerHTTP2StreamResetErrorConvertible` /
+            // `HTTPServerHTTP3StreamResetErrorConvertible`.
+            self.logger.debug(
+                "Error thrown while handling request: aborting.",
+                error: error,
+                metadata: [LoggingKeys.protocol: "\(requestContext.connectionContext.httpVersion)"]
+            )
+
+            // Only abort a response that is still in flight. A response the handler already concluded has nothing left
+            // to abort, and resetting the stream afterwards can make the peer discard a response it has already
+            // received in full: RFC 9000 § 3.1 permits `RESET_STREAM` from the "Data Sent" state, so over HTTP/3 the
+            // reset does reach the client rather than being dropped as it is over HTTP/2.
+            if !exchangeState.finishedWriting {
+                Self.abortRequest(requestContext: requestContext, error: error)
             }
-            if !writerState.wrapped.withLock({ $0.finishedWriting }) {
-                logger.error("Did not write response but error thrown.")
-            }
-            throw error
+
+            return false
         }
 
-        // If the handler didn't properly conclude the response, the HTTP codec
-        // is in an inconsistent state and the connection cannot be reused.
-        if !writerState.wrapped.withLock({ $0.finishedWriting }) {
-            self.logger.debug("Handler did not conclude the response. Closing connection.")
-            return nil
+        // If the handler didn't properly conclude the response, the HTTP codec is in an inconsistent state.
+        if !exchangeState.finishedWriting {
+            self.logger.debug("Handler did not conclude the response.")
+            return false
         }
 
-        // Recover the iterator for potential connection reuse. If the handler started
-        // reading the request body but didn't finish, the iterator was consumed by the
-        // reader and not returned, so we can't reuse the connection.
-        return readerState.takeIterator()
+        return true
+    }
+
+    #if HTTP3 && UnstableHTTPDatagrams
+    func invokeDatagramsEnabledHandler<Handler: HTTPServerRequestHandler>(
+        request: HTTPRequest,
+        requestContext: RequestContext,
+        inboundIterator: consuming sending NIOAsyncChannelInboundStream<HTTPRequestPart>.AsyncIterator,
+        outbound: NIOAsyncChannelOutboundWriter<HTTPResponsePart>,
+        datagramStreamFuture: EventLoopFuture<HTTP3UnreliableDatagramStream>,
+        handler: Handler
+    ) async
+    where
+        Handler.RequestContext == RequestContext,
+        Handler.Reader == Reader,
+        Handler.ResponseSender == ResponseSender
+    {
+        let exchangeState = ExchangeState()
+        _ = await self.invokeHandler(
+            request: request,
+            requestContext: requestContext,
+            exchangeState: exchangeState,
+            requestReader: Reader(
+                iterator: inboundIterator,
+                exchangeState: .singleUse(state: exchangeState),
+                datagramStreamFuture: datagramStreamFuture
+            ),
+            responseSender: ResponseSender(
+                writer: outbound,
+                exchangeState: .init(state: exchangeState),
+                datagramStreamFuture: datagramStreamFuture
+            ),
+            handler: handler
+        )
+    }
+    #endif  // HTTP3 && UnstableHTTPDatagrams
+
+    /// Invokes the request handler for an HTTP/2 or HTTP/3 stream.
+    func invokeHandler<Handler: HTTPServerRequestHandler>(
+        request: HTTPRequest,
+        requestContext: RequestContext,
+        inboundIterator: consuming sending NIOAsyncChannelInboundStream<HTTPRequestPart>.AsyncIterator,
+        outbound: NIOAsyncChannelOutboundWriter<HTTPResponsePart>,
+        handler: Handler
+    ) async
+    where
+        Handler.RequestContext == RequestContext,
+        Handler.Reader == Reader,
+        Handler.ResponseSender == ResponseSender
+    {
+        let exchangeState = ExchangeState()
+        _ = await self.invokeHandler(
+            request: request,
+            requestContext: requestContext,
+            exchangeState: exchangeState,
+            requestReader: Reader(iterator: inboundIterator, exchangeState: .singleUse(state: exchangeState)),
+            responseSender: ResponseSender(writer: outbound, exchangeState: .init(state: exchangeState)),
+            handler: handler
+        )
+    }
+
+    /// Invokes the request handler for an HTTP/1.1 request.
+    ///
+    /// - Parameters:
+    ///   - request: The request whose head was just read from `reuseCoordinator`.
+    ///   - reuseCoordinator: The connection's re-use coordinator.
+    /// - Returns: Whether the connection can carry another request.
+    func invokeHTTP1Handler<Handler: HTTPServerRequestHandler>(
+        request: HTTPRequest,
+        requestContext: RequestContext,
+        reuseCoordinator: inout HTTP1ConnectionReuseCoordinator,
+        handler: Handler
+    ) async -> Bool
+    where
+        Handler.RequestContext == RequestContext,
+        Handler.Reader == Reader,
+        Handler.ResponseSender == ResponseSender
+    {
+        let exchangeState = reuseCoordinator.state
+        let requestReader = reuseCoordinator.makeReader()
+        let responseSender = reuseCoordinator.makeResponseSender()
+
+        // If the handler failed or didn't conclude the response, the connection cannot be reused.
+        guard
+            await self.invokeHandler(
+                request: request,
+                requestContext: requestContext,
+                exchangeState: exchangeState,
+                requestReader: requestReader,
+                responseSender: responseSender,
+                handler: handler
+            )
+        else {
+            return false
+        }
+
+        // Try to take the iterator back. Note that `recoverIterator` will return `false` if the handler didn't read the
+        // request through to the request end part.
+        return reuseCoordinator.recoverIterator()
     }
 
     /// Fail the listening address promise if the server is shutting down before it began listening.
@@ -343,50 +470,29 @@ public struct NIOHTTPServer: HTTPServer {
             ()
         }
     }
-
-    /// Initiates a graceful shutdown, allowing existing connections to drain before closing.
-    private func beginGracefulShutdown(serverChannels: [ServerChannel]) {
-        self.finishListeningAddressPromise()
-
-        for serverChannel in serverChannels {
-            switch serverChannel {
-            case .plaintextHTTP1_1(_, let quiescingHelper),
-                .secureUpgrade(_, let quiescingHelper):
-                quiescingHelper.initiateShutdown(promise: nil)
-            }
-        }
-    }
-
-    /// Forcefully closes the server channels without waiting for existing connections to drain.
-    private func close(serverChannels: [ServerChannel]) {
-        self.finishListeningAddressPromise()
-
-        for serverChannel in serverChannels {
-            switch serverChannel {
-            case .plaintextHTTP1_1(let http1Channel, _):
-                http1Channel.channel.close(promise: nil)
-
-            case .secureUpgrade(let secureUpgradeChannel, _):
-                secureUpgradeChannel.channel.close(promise: nil)
-            }
-        }
-    }
-
 }
 
-@available(anyAppleOS 26.0, *)
+@available(anyAppleOS 27.0, *)
 extension ChannelPipeline.SynchronousOperations {
     /// Adds timeout handlers (idle, read header, read body) to the channel pipeline.
     ///
-    /// Only handlers for non-nil timeouts are installed. Called for HTTP/1.1 connection channels.
-    func addTimeoutHandlers(_ timeouts: NIOHTTPServerConfiguration.ConnectionTimeouts) throws {
+    /// Only handlers for non-nil timeouts are installed.
+    ///
+    /// - Parameters:
+    ///   - timeouts: The configured connection timeouts. Only handlers for non-nil timeouts are installed.
+    ///   - expectMultipleRequests: Whether the channel can receive more than one request. Pass `true` for an HTTP/1.1
+    ///     connection channel (for keep-alive), and `false` for an HTTP/2 or HTTP/3 stream channel.
+    func addTimeoutHandlers(
+        _ timeouts: NIOHTTPServerConfiguration.ConnectionTimeouts,
+        expectMultipleRequests: Bool
+    ) throws {
         try self.addIdleTimeoutHandlers(timeouts)
-        try self.addReadTimeoutHandlers(timeouts)
+        try self.addReadTimeoutHandlers(timeouts, expectMultipleRequests: expectMultipleRequests)
     }
 
-    /// Adds the connection idle timeout handler to the channel. Used by HTTP/1.1 connection
-    /// channels. (HTTP/2 delegates idle handling to `NIOHTTP2ServerConnectionManagementHandler`'s
-    /// `maxIdleTime`, which is stream-aware.)
+    /// Adds the connection idle timeout handler to the channel. Used by HTTP/1.1 connection channels. HTTP/2 delegates
+    /// idle handling to `NIOHTTP2ServerConnectionManagementHandler`'s `maxIdleTime`. Idle timeout is not currently
+    /// supported over HTTP/3.
     func addIdleTimeoutHandlers(_ timeouts: NIOHTTPServerConfiguration.ConnectionTimeouts) throws {
         if let idle = timeouts.idle {
             try self.addHandler(
@@ -395,32 +501,46 @@ extension ChannelPipeline.SynchronousOperations {
         }
     }
 
-    /// Adds only read header and body timeout handlers to the channel. Used for HTTP/1.1
-    /// connection channels and HTTP/2 per-stream channels.
-    func addReadTimeoutHandlers(_ timeouts: NIOHTTPServerConfiguration.ConnectionTimeouts) throws {
+    /// Adds header and body read timeout handlers to the channel.
+    ///
+    /// - Parameters:
+    ///   - timeouts: The configured connection timeouts. No handler is installed if both read timeouts are `nil`.
+    ///   - expectMultipleRequests: Whether the channel can receive more than one request. Pass `true` for an HTTP/1.1
+    ///     connection channel (for keep-alive), and `false` for an HTTP/2 or HTTP/3 stream channel.
+    func addReadTimeoutHandlers(
+        _ timeouts: NIOHTTPServerConfiguration.ConnectionTimeouts,
+        expectMultipleRequests: Bool
+    ) throws {
         let readHeader = timeouts.readHeader.map { TimeAmount($0) }
         let readBody = timeouts.readBody.map { TimeAmount($0) }
         if readHeader != nil || readBody != nil {
             try self.addHandler(
-                RequestTimeoutHandler(readHeaderTimeout: readHeader, readBodyTimeout: readBody)
+                RequestTimeoutHandler(
+                    readHeaderTimeout: readHeader,
+                    readBodyTimeout: readBody,
+                    expectMultipleRequests: expectMultipleRequests
+                )
             )
         }
     }
 }
 
-@available(anyAppleOS 26.0, *)
+@available(anyAppleOS 27.0, *)
 extension NIOHTTP2Handler.Configuration {
-    init(httpServerHTTP2Configuration http2Config: NIOHTTPServerConfiguration.HTTP2) {
-        let clampedTargetWindowSize = Self.clampTargetWindowSize(http2Config.targetWindowSize)
-        let clampedMaxFrameSize = Self.clampMaxFrameSize(http2Config.maxFrameSize)
+    init(_ configuration: NIOHTTPServerConfiguration.HTTP2) {
+        let clampedTargetWindowSize = Self.clampTargetWindowSize(configuration.targetWindowSize)
+        let clampedMaxFrameSize = Self.clampMaxFrameSize(configuration.maxFrameSize)
 
         var http2HandlerConnectionConfiguration = NIOHTTP2Handler.ConnectionConfiguration()
-        let http2HandlerHTTP2Settings = HTTP2Settings([
+        var http2HandlerHTTP2Settings = HTTP2Settings([
             HTTP2Setting(parameter: .initialWindowSize, value: clampedTargetWindowSize),
             HTTP2Setting(parameter: .maxFrameSize, value: clampedMaxFrameSize),
-            HTTP2Setting(parameter: .maxConcurrentStreams, value: http2Config.maxConcurrentStreams),
+            HTTP2Setting(parameter: .maxConcurrentStreams, value: configuration.maxConcurrentStreams),
             HTTP2Setting(parameter: .maxHeaderListSize, value: HPACKDecoder.defaultMaxHeaderListSize),
         ])
+        if configuration.enableConnectProtocol {
+            http2HandlerHTTP2Settings.append(HTTP2Setting(parameter: .enableConnectProtocol, value: 1))
+        }
 
         http2HandlerConnectionConfiguration.initialSettings = http2HandlerHTTP2Settings
 
@@ -449,5 +569,146 @@ extension NIOHTTP2Handler.Configuration {
             clampedMaxFrameSize = maxFrameSize
         }
         return clampedMaxFrameSize
+    }
+}
+
+@available(anyAppleOS 27.0, *)
+extension NIOAsyncChannelInboundStream<HTTPRequestPart>.AsyncIterator {
+    /// Reads the next request head from the iterator. Returns `nil` if the connection is done or an unexpected part is
+    /// received.
+    ///
+    /// Skips over leftover `.body` and `.end` parts from a previous request that the handler didn't fully consume.
+    mutating func nextRequestHead(logger: Logger) async throws -> HTTPRequest? {
+        while true {
+            switch try await self.next(isolation: #isolation) {
+            case .head(let request):
+                return request
+            case .body, .end:
+                // Leftover parts from a previous request. Skip and look for the next head.
+                continue
+            case .none:
+                logger.trace("No more request parts on connection")
+                return nil
+            }
+        }
+    }
+}
+
+/// A request channel and the signal that its client has stopped waiting for a response.
+///
+/// The two travel together because the signal's other half — the continuation — is given to the channel's
+/// ``ClientClosedMonitor`` while its pipeline is built, so this is what carries the stream out to the code
+/// that races against it. HTTP/3 streams carry theirs in ``NIOHTTPServer/HTTP3Stream`` instead, which
+/// already bundles per-stream state.
+@available(anyAppleOS 27.0, *)
+struct HTTPRequestChannelAndCancellationSignal: Sendable {
+    var channel: NIOAsyncChannel<HTTPRequestPart, HTTPResponsePart>
+    var clientClosed: AsyncStream<Void>
+}
+
+@available(anyAppleOS 27.0, *)
+extension ServerBootstrap {
+    /// Makes a `ServerBootstrap` alongside the `ServerQuiescingHelper` used to later shut that listener down gracefully.
+    ///
+    /// - Note: A `ConnectionLimitHandler` is only installed when `connectionLimits` sets at least one limit.
+    static func makeTCPBootstrap(
+        listeningSocketGroup: any EventLoopGroup,
+        acceptedConnectionsGroup: any EventLoopGroup,
+        connectionLimits: NIOHTTPServerConfiguration.TCPConnectionLimits,
+        logger: Logger
+    ) -> (ServerBootstrap, ServerQuiescingHelper) {
+        let serverQuiescingHelper = ServerQuiescingHelper(group: listeningSocketGroup)
+
+        let bootstrap = ServerBootstrap(group: listeningSocketGroup, childGroup: acceptedConnectionsGroup)
+            .serverChannelOption(.socketOption(.so_reuseaddr), value: 1)
+            .serverChannelInitializer { channel in
+                channel.eventLoop.makeCompletedFuture {
+                    try channel.pipeline.syncOperations.addHandler(
+                        serverQuiescingHelper.makeServerChannelHandler(channel: channel)
+                    )
+
+                    if connectionLimits.isEnabled {
+                        try channel.pipeline.syncOperations.addHandler(
+                            ConnectionLimitHandler(
+                                maxConnections: connectionLimits.maxConnections,
+                                newConnectionsPerSecond: connectionLimits.newConnectionsPerSecond,
+                                maxConcurrentTLSHandshakes: connectionLimits.maxConcurrentTLSHandshakes,
+                                logger: logger
+                            )
+                        )
+                    }
+                }
+            }
+
+        return (bootstrap, serverQuiescingHelper)
+    }
+}
+
+@available(anyAppleOS 27.0, *)
+extension NIOHTTPServer {
+    /// Awaits the next address from `iterator`.
+    func nextBoundAddress(
+        from iterator: inout sending AsyncThrowingStream<NIOCore.SocketAddress, any Error>.AsyncIterator
+    ) async throws -> NIOCore.SocketAddress {
+        guard let address = try await iterator.next() else {
+            throw ListeningAddressError.addressOrPortNotAvailable
+        }
+        return address
+    }
+
+    /// Provides a TCP listening channel bound to `address`. The underlying socket is closed when either returning or
+    /// throwing from the `body` closure.
+    ///
+    /// - Note: The bind address is yielded to the provided `addressContinuation` immediately after the TCP socket has
+    ///   been bound.
+    func withTCPChannel<Child: Sendable>(
+        address: NIOCore.SocketAddress,
+        addressContinuation: AsyncThrowingStream<NIOCore.SocketAddress, any Error>.Continuation,
+        listeningSocketGroup: any EventLoopGroup,
+        acceptedConnectionsGroup: any EventLoopGroup,
+        childChannelInitializer: @escaping @Sendable (any Channel) -> EventLoopFuture<Child>,
+        _ body: (NIOAsyncChannelInboundStream<Child>) async throws -> Void
+    ) async throws {
+        let (bootstrap, serverQuiescingHelper) = ServerBootstrap.makeTCPBootstrap(
+            listeningSocketGroup: listeningSocketGroup,
+            acceptedConnectionsGroup: acceptedConnectionsGroup,
+            connectionLimits: self.configuration.tcpConnectionLimits,
+            logger: self.logger
+        )
+
+        let serverChannel: NIOAsyncChannel<Child, Never>
+        do {
+            serverChannel = try await bootstrap.bind(to: address, childChannelInitializer: childChannelInitializer)
+        } catch {
+            addressContinuation.finish(throwing: error)
+            throw error
+        }
+
+        try await withTaskCancellationHandler {
+            try await withGracefulShutdownHandler {
+                if Task.isCancelled || Task.isShuttingDownGracefully {
+                    // The cancellation/shutdown handler will have closed the socket. Just await the closeFuture here.
+                    try? await serverChannel.channel.closeFuture.get()
+                    return
+                }
+
+                guard let localAddress = serverChannel.channel.localAddress else {
+                    addressContinuation.finish(throwing: ListeningAddressError.addressOrPortNotAvailable)
+                    throw ListeningAddressError.addressOrPortNotAvailable
+                }
+
+                addressContinuation.yield(localAddress)
+
+                try await serverChannel.executeThenClose { inboundConnectionStream in
+                    try await body(inboundConnectionStream)
+                }
+            } onGracefulShutdown: {
+                addressContinuation.finish(throwing: ListeningAddressError.serverClosed)
+                serverQuiescingHelper.initiateShutdown(promise: nil)
+            }
+        } onCancel: {
+            addressContinuation.finish(throwing: ListeningAddressError.serverClosed)
+            serverChannel.channel.close(promise: nil)
+        }
     }
 }

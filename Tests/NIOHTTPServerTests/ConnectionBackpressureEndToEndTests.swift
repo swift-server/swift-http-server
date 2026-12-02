@@ -23,181 +23,197 @@ import Testing
 
 @Suite("Connection Backpressure End-to-End")
 struct ConnectionBackpressureEndToEndTests {
-    let serverLogger = Logger(label: "ConnectionBackpressureE2ETests")
+    let serverLogger = Logger(label: "ConnectionBackpressureE2ETests.server")
+    let clientLogger = Logger(label: "ConnectionBackpressureE2ETests.client")
 
-    @available(anyAppleOS 26.0, *)
-    @Test("Requests succeed under connection limit")
-    func requestsSucceedUnderConnectionLimit() async throws {
-        var configuration = try NIOHTTPServerConfiguration(
-            bindTarget: .hostAndPort(host: "127.0.0.1", port: 0),
-            supportedHTTPVersions: [.http1_1],
-            transportSecurity: .plaintext
-        )
-        configuration.maxConnections = 2
-        configuration.connectionTimeouts = .init(idle: nil, readHeader: nil, readBody: nil)
-
-        let server = NIOHTTPServer(
-            logger: self.serverLogger,
-            configuration: configuration
-        )
+    @available(anyAppleOS 27.0, *)
+    @Test(
+        "Requests succeed under connection limit",
+        arguments: [NIOHTTPServer.HTTPVersion.plaintextHTTP1_1, .http1_1, .http2]
+    )
+    func requestsSucceedUnderConnectionLimit(httpVersion: NIOHTTPServer.HTTPVersion) async throws {
+        let (server, clientConfiguration) = try TestHelpers.makeServerAndClientConfiguration(
+            for: httpVersion,
+            clientLogger: self.clientLogger,
+            serverLogger: self.serverLogger
+        ) { configuration in
+            configuration.tcpConnectionLimits = .init(maxConnections: 2)
+            configuration.connectionTimeouts = .init(idle: nil, readHeader: nil, readBody: nil)
+        }
 
         try await confirmation(expectedCount: 2) { responseReceived in
-            try await NIOHTTPServerTests.withServer(
+            try await TestHelpers.withServer(
                 server: server,
                 serverHandler: HTTPServerClosureRequestHandler { _, _, reader, responseSender in
-                    try await NIOHTTPServerTests.echoResponse(
+                    try await TestHelpers.echoResponse(
                         readUpTo: 1024,
                         reader: reader,
                         sender: responseSender
                     )
-                },
-                body: { serverAddress in
-                    try await withThrowingTaskGroup { group in
-                        for _ in 0..<2 {
-                            group.addTask {
-                                let client = try await ClientBootstrap(
-                                    group: .singletonMultiThreadedEventLoopGroup
-                                ).connectToTestHTTP1Server(at: serverAddress)
+                }
+            ) { serverAddress in
+                try await withThrowingTaskGroup { group in
+                    for _ in 0..<2 {
+                        group.addTask {
+                            try await TestClientConnection.withConnectedRequestChannel(
+                                configuration: clientConfiguration,
+                                serverAddress: serverAddress
+                            ) { inbound, outbound in
+                                try await outbound.write(.testHead(method: .get, for: httpVersion))
+                                try await outbound.write(.end(nil))
 
-                                try await client.executeThenClose { inbound, outbound in
-                                    try await outbound.write(
-                                        .head(.init(method: .get, scheme: "http", authority: "", path: "/"))
-                                    )
-                                    try await outbound.write(.end(nil))
+                                try await TestHelpers.validateResponse(
+                                    inbound,
+                                    expectedHead: [.makeResponse(status: .ok, for: httpVersion)],
+                                    expectedBody: [],
+                                    expectStreamEnd: false
+                                )
 
-                                    try await NIOHTTPServerTests.validateResponse(
-                                        inbound,
-                                        expectedHead: [NIOHTTPServerTests.responseHead(status: .ok, for: .http1_1)],
-                                        expectedBody: [],
-                                        expectStreamEnd: false
-                                    )
-
-                                    responseReceived()
-                                }
+                                responseReceived()
                             }
                         }
-
-                        try await group.waitForAll()
                     }
+
+                    try await group.waitForAll()
                 }
-            )
+            }
         }
     }
 
-    @available(anyAppleOS 26.0, *)
-    @Test("More connections than maxConnections all eventually complete")
-    func moreConnectionsThanLimitAllComplete() async throws {
-        var configuration = try NIOHTTPServerConfiguration(
-            bindTarget: .hostAndPort(host: "127.0.0.1", port: 0),
-            supportedHTTPVersions: [.http1_1],
-            transportSecurity: .plaintext
+    @available(anyAppleOS 27.0, *)
+    @Test(
+        "More connections than maxConnections all eventually complete",
+        arguments: [NIOHTTPServer.HTTPVersion.plaintextHTTP1_1, .http1_1, .http2]
+    )
+    func moreConnectionsThanLimitAllComplete(httpVersion: NIOHTTPServer.HTTPVersion) async throws {
+        // Open 20 connections at once with maxConnections: 2.
+        try await self.expectAllConnectionsComplete(
+            numConnections: 20,
+            limits: .init(maxConnections: 2),
+            httpVersion: httpVersion
         )
-        configuration.maxConnections = 2
-        configuration.connectionTimeouts = .init(idle: nil, readHeader: nil, readBody: nil)
+    }
 
-        let server = NIOHTTPServer(
-            logger: self.serverLogger,
-            configuration: configuration
+    @available(anyAppleOS 27.0, *)
+    @Test(
+        "More connections than the rate limit all eventually complete",
+        arguments: [NIOHTTPServer.HTTPVersion.plaintextHTTP1_1, .http1_1, .http2]
+    )
+    func moreConnectionsThanRateLimitAllComplete(httpVersion: NIOHTTPServer.HTTPVersion) async throws {
+        // Open 30 connections at once with a rate of 20 per second. All should eventually complete, as the connections
+        // beyond the burst wait in the backlog until the rate limiter has a token for them.
+        try await self.expectAllConnectionsComplete(
+            numConnections: 30,
+            limits: .init(newConnectionsPerSecond: 20),
+            httpVersion: httpVersion
         )
+    }
 
-        // Open 5 connections with maxConnections: 2. All should eventually complete
-        // as the connection limit handler releases slots when connections close.
-        let numConnections = 5
+    /// Opens `numConnections` concurrent connections to a server with `limits`, and checks that every one of them gets a
+    /// response.
+    @available(anyAppleOS 27.0, *)
+    private func expectAllConnectionsComplete(
+        numConnections: Int,
+        limits: NIOHTTPServerConfiguration.TCPConnectionLimits,
+        httpVersion: NIOHTTPServer.HTTPVersion
+    ) async throws {
+        let (server, clientConfiguration) = try TestHelpers.makeServerAndClientConfiguration(
+            for: httpVersion,
+            clientLogger: self.clientLogger,
+            serverLogger: self.serverLogger
+        ) { configuration in
+            configuration.tcpConnectionLimits = limits
+            configuration.connectionTimeouts = .init(idle: nil, readHeader: nil, readBody: nil)
+        }
+
         try await confirmation(expectedCount: numConnections) { responseReceived in
-            try await NIOHTTPServerTests.withServer(
+            try await TestHelpers.withServer(
                 server: server,
                 serverHandler: HTTPServerClosureRequestHandler { _, _, reader, responseSender in
-                    try await NIOHTTPServerTests.echoResponse(
+                    try await TestHelpers.echoResponse(
                         readUpTo: 1024,
                         reader: reader,
                         sender: responseSender
                     )
-                },
-                body: { serverAddress in
-                    await withThrowingTaskGroup { group in
-                        for _ in 0..<numConnections {
-                            group.addTask {
-                                let client = try await ClientBootstrap(
-                                    group: .singletonMultiThreadedEventLoopGroup
-                                ).connectToTestHTTP1Server(at: serverAddress)
+                }
+            ) { serverAddress in
+                try await withThrowingTaskGroup(of: Void.self) { group in
+                    for _ in 0..<numConnections {
+                        group.addTask {
+                            try await TestClientConnection.withConnectedRequestChannel(
+                                configuration: clientConfiguration,
+                                serverAddress: serverAddress
+                            ) { inbound, outbound in
+                                try await outbound.write(.testHead(method: .get, for: httpVersion))
+                                try await outbound.write(.end(nil))
 
-                                try await client.executeThenClose { inbound, outbound in
-                                    try await outbound.write(
-                                        .head(.init(method: .get, scheme: "http", authority: "", path: "/"))
-                                    )
-                                    try await outbound.write(.end(nil))
+                                try await TestHelpers.validateResponse(
+                                    inbound,
+                                    expectedHead: [.makeResponse(status: .ok, for: httpVersion)],
+                                    expectedBody: [],
+                                    expectStreamEnd: false
+                                )
 
-                                    try await NIOHTTPServerTests.validateResponse(
-                                        inbound,
-                                        expectedHead: [NIOHTTPServerTests.responseHead(status: .ok, for: .http1_1)],
-                                        expectedBody: [],
-                                        expectStreamEnd: false
-                                    )
-
-                                    responseReceived()
-                                }
+                                responseReceived()
                             }
                         }
                     }
+
+                    try await group.waitForAll()
                 }
-            )
+            }
         }
     }
 
-    @available(anyAppleOS 26.0, *)
-    @Test("No connection limit by default")
-    func noConnectionLimitByDefault() async throws {
-        var configuration = try NIOHTTPServerConfiguration(
-            bindTarget: .hostAndPort(host: "127.0.0.1", port: 0),
-            supportedHTTPVersions: [.http1_1],
-            transportSecurity: .plaintext
-        )
-        configuration.connectionTimeouts = .init(idle: nil, readHeader: nil, readBody: nil)
-
-        let server = NIOHTTPServer(
-            logger: self.serverLogger,
-            configuration: configuration
-        )
+    @available(anyAppleOS 27.0, *)
+    @Test(
+        "No connection limit by default",
+        arguments: [NIOHTTPServer.HTTPVersion.plaintextHTTP1_1, .http1_1, .http2]
+    )
+    func noConnectionLimitByDefault(httpVersion: NIOHTTPServer.HTTPVersion) async throws {
+        let (server, clientConfiguration) = try TestHelpers.makeServerAndClientConfiguration(
+            for: httpVersion,
+            clientLogger: self.clientLogger,
+            serverLogger: self.serverLogger
+        ) { configuration in
+            configuration.connectionTimeouts = .init(idle: nil, readHeader: nil, readBody: nil)
+        }
 
         let numConnections = 5
         try await confirmation(expectedCount: numConnections) { responseReceived in
-            try await NIOHTTPServerTests.withServer(
+            try await TestHelpers.withServer(
                 server: server,
                 serverHandler: HTTPServerClosureRequestHandler { _, _, reader, responseSender in
-                    try await NIOHTTPServerTests.echoResponse(
+                    try await TestHelpers.echoResponse(
                         readUpTo: 1024,
                         reader: reader,
                         sender: responseSender
                     )
-                },
-                body: { serverAddress in
-                    await withThrowingTaskGroup { group in
-                        for _ in 0..<numConnections {
-                            group.addTask {
-                                let client = try await ClientBootstrap(
-                                    group: .singletonMultiThreadedEventLoopGroup
-                                ).connectToTestHTTP1Server(at: serverAddress)
+                }
+            ) { serverAddress in
+                await withThrowingTaskGroup { group in
+                    for _ in 0..<numConnections {
+                        group.addTask {
+                            try await TestClientConnection.withConnectedRequestChannel(
+                                configuration: clientConfiguration,
+                                serverAddress: serverAddress
+                            ) { inbound, outbound in
+                                try await outbound.write(.testHead(method: .get, for: httpVersion))
+                                try await outbound.write(.end(nil))
 
-                                try await client.executeThenClose { inbound, outbound in
-                                    try await outbound.write(
-                                        .head(.init(method: .get, scheme: "http", authority: "", path: "/"))
-                                    )
-                                    try await outbound.write(.end(nil))
+                                try await TestHelpers.validateResponse(
+                                    inbound,
+                                    expectedHead: [.makeResponse(status: .ok, for: httpVersion)],
+                                    expectedBody: [],
+                                    expectStreamEnd: false
+                                )
 
-                                    try await NIOHTTPServerTests.validateResponse(
-                                        inbound,
-                                        expectedHead: [NIOHTTPServerTests.responseHead(status: .ok, for: .http1_1)],
-                                        expectedBody: [],
-                                        expectStreamEnd: false
-                                    )
-
-                                    responseReceived()
-                                }
+                                responseReceived()
                             }
                         }
                     }
                 }
-            )
+            }
         }
     }
 }

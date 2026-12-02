@@ -20,7 +20,7 @@ import NIOHTTP2
 import SwiftASN1
 public import X509
 
-@available(anyAppleOS 26.0, *)
+@available(anyAppleOS 27.0, *)
 extension NIOHTTPServerConfiguration {
     /// Initialize the server configuration from a config reader.
     ///
@@ -36,14 +36,25 @@ extension NIOHTTPServerConfiguration {
     ///   `bindTargets.hosts` and `bindTargets.ports`. Exactly one of `"bindTarget"` or `"bindTargets"` must be
     ///   provided.
     ///
-    /// - **`"http"`**: Supported HTTP versions and protocol settings. Supported keys are `"versions"`
-    ///   (a string array of `"http1_1"` and/or `"http2"`) and, when HTTP/2 is enabled, `"http2"` (see
-    ///   ``HTTP2/init(config:)``).
+    /// - **`"http"`**: Supported HTTP versions and per-version settings:
+    ///   - `"versions"` (required string array): the HTTP versions to support (permitted values: `"http1_1"`,
+    ///      `"http2"`, `"http3"`).
+    ///   - `"http2"`: HTTP/2 settings, read when `"http2"` is contained in `"versions"` (see ``HTTP2/init(config:)``).
+    ///   - `"http3"`: HTTP/3 settings, read when `"http3"` is contained in `"versions"` (see ``HTTP3/init(config:)``).
     ///
     /// - **`"transportSecurity"`**: The transport security mode: plaintext, TLS, or mTLS (see
     ///   ``TransportSecurity/init(config:customCertificateVerificationCallback:)``).
     ///
     /// - **`"backpressureStrategy"`**: The backpressure strategy (see ``BackPressureStrategy/init(config:)``).
+    ///
+    /// - **`"tcpConnectionLimits"`**: Limits on the connections each TCP listener accepts (see
+    ///   ``TCPConnectionLimits/init(config:)``). Only valid when HTTP/1.1 or HTTP/2 is supported.
+    ///
+    /// - **`"connectionTimeouts"`**: The idle, header read, and body read timeouts applied to connections (see
+    ///   ``ConnectionTimeouts/init(config:)``).
+    ///
+    /// - **`"gracefulShutdown"`**: The graceful shutdown behavior of connections (see
+    ///   ``GracefulShutdownConfiguration/init(config:)``).
     ///
     /// - Parameters:
     ///   - config: The configuration reader to read configuration values from.
@@ -59,6 +70,8 @@ extension NIOHTTPServerConfiguration {
     ///       `"bindTarget"` and `"bindTargets"` are provided.
     ///     - Throws `NIOHTTPServerSwiftConfigurationError/bindTargetsHostsAndPortsLengthMismatch` if
     ///       `bindTargets.hosts` and `bindTargets.ports` have different lengths.
+    ///     - Throws `NIOHTTPServerConfigurationError` if the connection limits are invalid: if a limit is out of range,
+    ///       or if a limit that doesn't apply to the supported HTTP versions is set.
     public init(
         config: ConfigReader,
         customCertificateVerificationCallback: (
@@ -76,8 +89,11 @@ extension NIOHTTPServerConfiguration {
             )
         )
         self.backpressureStrategy = .init(config: snapshot.scoped(to: "backpressureStrategy"))
-        self.maxConnections = snapshot.int(forKey: "maxConnections")
+        self.tcpConnectionLimits = .init(config: snapshot.scoped(to: "tcpConnectionLimits"))
         self.connectionTimeouts = .init(config: snapshot.scoped(to: "connectionTimeouts"))
+        self.gracefulShutdown = .init(config: snapshot.scoped(to: "gracefulShutdown"))
+
+        try self.validateConnectionLimits()
     }
 
     /// Reads bind targets from either the singular `bindTarget` scope or the plural `bindTargets` scope.
@@ -112,7 +128,7 @@ extension NIOHTTPServerConfiguration {
     }
 }
 
-@available(anyAppleOS 26.0, *)
+@available(anyAppleOS 27.0, *)
 extension NIOHTTPServerConfiguration.BindTarget {
     /// Initialize a bind target configuration from a config reader.
     ///
@@ -131,23 +147,21 @@ extension NIOHTTPServerConfiguration.BindTarget {
     }
 }
 
-private enum HTTPVersionKind: String {
-    case http1_1
-    case http2
-}
-
-@available(anyAppleOS 26.0, *)
+@available(anyAppleOS 27.0, *)
 extension Set where Element == NIOHTTPServerConfiguration.HTTPVersion {
     /// Initialize a supported HTTP versions configuration from a config reader.
     ///
     /// ## Configuration keys:
     /// - `versions` (string array, required): A set of HTTP versions the server should support (permitted values:
-    ///    `"http1_1"`, `"http2"`).
-    ///    - If `"http2"` is contained in this array, then HTTP/2 configuration can be specified under the `"http2"`
-    ///      key. See ``NIOHTTPServerConfiguration/HTTP2/init(config:)`` for the supported keys under `"http2"`.
+    ///    `"http1_1"`, `"http2"`, `"http3"`).
+    ///    - If `"http2"` and/or `"http3"` are contained in this array, the corresponding protocol configuration can be
+    ///      specified under the `"http2"` or `"http3"` key respectively. See
+    ///      ``NIOHTTPServerConfiguration/HTTP2/init(config:)`` and ``NIOHTTPServerConfiguration/HTTP3/init(config:)``
+    ///      for the supported keys.
     ///
     /// - Throws `NIOHTTPServerConfigurationError/noSupportedHTTPVersionsSpecified` if no supported HTTP versions are
     ///   specified under the "versions" key.
+    ///
     /// - Parameter config: The configuration reader.
     public init(config: ConfigSnapshotReader) throws {
         self = .init()
@@ -168,12 +182,18 @@ extension Set where Element == NIOHTTPServerConfiguration.HTTPVersion {
             case .http2:
                 let h2Config = NIOHTTPServerConfiguration.HTTP2(config: config.scoped(to: "http2"))
                 self.insert(.http2(config: h2Config))
+
+            #if HTTP3
+            case .http3:
+                let h3Config = try NIOHTTPServerConfiguration.HTTP3(config: config.scoped(to: "http3"))
+                self.insert(.http3(config: h3Config))
+            #endif
             }
         }
     }
 }
 
-@available(anyAppleOS 26.0, *)
+@available(anyAppleOS 27.0, *)
 extension NIOHTTPServerConfiguration.TransportSecurity {
     /// Initialize a transport security configuration from a config reader.
     ///
@@ -181,7 +201,7 @@ extension NIOHTTPServerConfiguration.TransportSecurity {
     /// - `mode` (string, required): The transport security mode for the server (permitted values: `"plaintext"`,
     ///   `"tls"`, `"mTLS"`).
     /// - `credentialSource` (string, required for `"tls"` and `"mTLS"`): How TLS credentials are provided (permitted
-    ///   values: `"inline"`, `"file"`).
+    ///   values: `"inline"`, `"file"`, `"rawPublicKey"`).
     ///
     /// ### Configuration keys for `credentialSource: "inline"`:
     /// - `certificateChainPEMString` (string, required): PEM-formatted certificate chain content.
@@ -193,7 +213,11 @@ extension NIOHTTPServerConfiguration.TransportSecurity {
     /// - `refreshInterval` (int, optional): The interval (in seconds) at which the certificate chain and private key
     ///    will be reloaded. If omitted, credentials are loaded from the file only once at startup.
     ///
-    /// ### Configuration keys for `mode: "mTLS"`:
+    /// ### Configuration keys for `credentialSource: "rawPublicKey"` (only supported over HTTP/3):
+    /// - `publicKeyDERPath` (string, required): Path to the DER-encoded public key file.
+    /// - `privateKeyDERPath` (string, required): Path to the DER-encoded private key file.
+    ///
+    /// ### Configuration keys for `mode: "mTLS"` (not supported over HTTP/3):
     /// - `trustRootsSource` (string, required): How trust roots are provided (permitted values: `"inline"`, `"file"`,
     ///    `"systemDefaults"`, `"customCertificateVerificationCallback"`).
     /// - `trustRootsPEMString` (string, required for `trustRootsSource: "inline"`): The root certificates as a
@@ -244,12 +268,15 @@ extension NIOHTTPServerConfiguration.TransportSecurity {
     }
 }
 
-@available(anyAppleOS 26.0, *)
+@available(anyAppleOS 27.0, *)
 extension NIOHTTPServerConfiguration.TransportSecurity.TLSCredentials {
     /// Initialize TLS credentials (certificate chain and private key) from a config reader.
     ///
-    /// When `credentialSource` is `"inline"`, the certificate chain and private key are read as PEM strings from the
-    /// configuration. When `"file"`, they are loaded from disk, optionally reloading at a configured interval.
+    /// - When `credentialSource` is `"inline"`, the certificate chain and private key are read as PEM strings.
+    /// - When `credentialSource` is `"file"`, the certificate chain and private key are loaded from disk, and
+    ///   optionally reloaded at a configured interval.
+    /// - When `credentialSource` is `"rawPublicKey"` (only supported over HTTP/3), DER-encoded public and private key
+    ///   file paths are read.
     fileprivate init(config: ConfigSnapshotReader) throws {
         let credentialSource = try config.requiredString(
             forKey: "credentialSource",
@@ -261,10 +288,12 @@ extension NIOHTTPServerConfiguration.TransportSecurity.TLSCredentials {
             let certificateChainPEMString = try config.requiredString(forKey: "certificateChainPEMString")
             let privateKeyPEMString = try config.requiredString(forKey: "privateKeyPEMString", isSecret: true)
 
-            self = .inMemory(
-                certificateChain: try PEMDocument.parseMultiple(pemString: certificateChainPEMString)
-                    .map { try Certificate(pemEncoded: $0.pemString) },
-                privateKey: try .init(pemEncoded: privateKeyPEMString)
+            self = .x509(
+                .certificates(
+                    chain: try PEMDocument.parseMultiple(pemString: certificateChainPEMString)
+                        .map { try Certificate(pemEncoded: $0.pemString) },
+                    privateKey: try .init(pemEncoded: privateKeyPEMString)
+                )
             )
 
         case .file:
@@ -273,24 +302,33 @@ extension NIOHTTPServerConfiguration.TransportSecurity.TLSCredentials {
             let refreshInterval = config.int(forKey: "refreshInterval")
 
             if let refreshInterval {
-                self = .reloading(
-                    certificateReloader: TimedCertificateReloader(
-                        refreshInterval: .seconds(refreshInterval),
-                        certificateSource: .init(location: .file(path: certificateChainPEMPath), format: .pem),
-                        privateKeySource: .init(location: .file(path: privateKeyPEMPath), format: .pem)
+                self = .x509(
+                    .reloading(
+                        TimedCertificateReloader(
+                            refreshInterval: .seconds(refreshInterval),
+                            certificateSource: .init(location: .file(path: certificateChainPEMPath), format: .pem),
+                            privateKeySource: .init(location: .file(path: privateKeyPEMPath), format: .pem)
+                        )
                     )
                 )
             } else {
-                self = .pemFile(
-                    certificateChainPath: certificateChainPEMPath,
-                    privateKeyPath: privateKeyPEMPath
-                )
+                self = .x509(.pemFile(certificateChainPath: certificateChainPEMPath, privateKeyPath: privateKeyPEMPath))
             }
+
+        #if HTTP3
+        case .rawPublicKey:
+            self = .rawPublicKey(
+                .derFile(
+                    publicKeyPath: try config.requiredString(forKey: "publicKeyDERPath"),
+                    privateKeyPath: try config.requiredString(forKey: "privateKeyDERPath")
+                )
+            )
+        #endif
         }
     }
 }
 
-@available(anyAppleOS 26.0, *)
+@available(anyAppleOS 27.0, *)
 extension NIOHTTPServerConfiguration.TransportSecurity.MTLSTrustConfiguration {
     /// Initialize an mTLS trust configuration from a config reader.
     ///
@@ -331,21 +369,23 @@ extension NIOHTTPServerConfiguration.TransportSecurity.MTLSTrustConfiguration {
         switch trustRootsSource {
         case .inline:
             let trustRootsPEMString = try config.requiredString(forKey: "trustRootsPEMString")
-            self = .inMemory(
-                trustRoots: try PEMDocument.parseMultiple(pemString: trustRootsPEMString)
-                    .map { try Certificate(pemEncoded: $0.pemString) },
+            self.init(
+                .certificates(
+                    trustRoots: try PEMDocument.parseMultiple(pemString: trustRootsPEMString)
+                        .map { try Certificate(pemEncoded: $0.pemString) }
+                ),
                 certificateVerification: .init(certificateVerificationMode)
             )
 
         case .file:
             let trustRootsPEMPath = try config.requiredString(forKey: "trustRootsPEMPath")
-            self = .pemFile(
-                path: trustRootsPEMPath,
+            self.init(
+                .pemFile(trustRootsPath: trustRootsPEMPath),
                 certificateVerification: .init(certificateVerificationMode)
             )
 
         case .systemDefaults:
-            self = .systemDefaults(certificateVerification: .init(certificateVerificationMode))
+            self.init(.systemDefaults, certificateVerification: .init(certificateVerificationMode))
 
         case .customCertificateVerificationCallback:
             guard let customCertificateVerificationCallback else {
@@ -354,15 +394,15 @@ extension NIOHTTPServerConfiguration.TransportSecurity.MTLSTrustConfiguration {
                 throw NIOHTTPServerSwiftConfigurationError.trustRootsSourceAndVerificationCallbackMismatch
             }
 
-            self = .customCertificateVerificationCallback(
-                customCertificateVerificationCallback,
+            self.init(
+                .customCertificateVerificationCallback(customCertificateVerificationCallback),
                 certificateVerification: .init(certificateVerificationMode)
             )
         }
     }
 }
 
-@available(anyAppleOS 26.0, *)
+@available(anyAppleOS 27.0, *)
 extension NIOHTTPServerConfiguration.BackPressureStrategy {
     /// Initialize the backpressure strategy configuration from a config reader.
     ///
@@ -389,61 +429,18 @@ extension NIOHTTPServerConfiguration.BackPressureStrategy {
     }
 }
 
-@available(anyAppleOS 26.0, *)
-extension NIOHTTPServerConfiguration.HTTP2 {
-    /// Initialize a HTTP/2 configuration from a config reader.
-    ///
-    /// ## Configuration keys:
-    /// - `maxFrameSize` (int, optional, default: 2^14): The maximum frame size to be used in an HTTP/2 connection.
-    /// - `targetWindowSize` (int, optional, default: 2^16 - 1): The target window size to be used in an HTTP/2
-    ///    connection.
-    /// - `maxConcurrentStreams` (int, optional, default: 100): The maximum number of concurrent streams in an HTTP/2
-    ///    connection.
-    /// - `gracefulShutdown.maximumDuration` (int, optional, default: nil): The maximum amount of time (in seconds) that
-    ///   the connection has to close gracefully.
-    ///
-    /// - Parameter config: The configuration reader.
-    public init(config: ConfigSnapshotReader) {
-        self.init(
-            maxFrameSize: config.int(
-                forKey: "maxFrameSize",
-                default: NIOHTTPServerConfiguration.HTTP2.defaultMaxFrameSize
-            ),
-            targetWindowSize: config.int(
-                forKey: "targetWindowSize",
-                default: NIOHTTPServerConfiguration.HTTP2.defaultTargetWindowSize
-            ),
-            maxConcurrentStreams: config.int(forKey: "maxConcurrentStreams", default: 100),
-            gracefulShutdown: .init(config: config.scoped(to: "gracefulShutdown"))
-        )
-    }
-}
-
-@available(anyAppleOS 26.0, *)
-extension NIOHTTPServerConfiguration.HTTP2.GracefulShutdownConfiguration {
-    /// Initialize a HTTP/2 graceful shutdown configuration from a config reader.
-    ///
-    /// ## Configuration keys:
-    /// - `maximumDuration` (int, optional, default: nil): The maximum amount of time (in seconds) that the connection
-    ///   has to close gracefully.
-    ///
-    /// - Parameter config: The configuration reader.
-    public init(config: ConfigSnapshotReader) {
-        self.init(
-            maximumGracefulShutdownDuration: config.int(forKey: "maximumDuration").map { .seconds($0) }
-        )
-    }
-}
-
-@available(anyAppleOS 26.0, *)
+@available(anyAppleOS 27.0, *)
 extension Set where Element == NIOHTTPServerConfiguration.HTTPVersion {
     fileprivate enum HTTPVersionKind: String {
         case http1_1
         case http2
+        #if HTTP3
+        case http3
+        #endif
     }
 }
 
-@available(anyAppleOS 26.0, *)
+@available(anyAppleOS 27.0, *)
 extension NIOHTTPServerConfiguration.TransportSecurity {
     fileprivate enum TransportSecurityMode: String {
         case plaintext
@@ -454,10 +451,13 @@ extension NIOHTTPServerConfiguration.TransportSecurity {
     fileprivate enum CredentialSource: String {
         case inline
         case file
+        #if HTTP3
+        case rawPublicKey
+        #endif
     }
 }
 
-@available(anyAppleOS 26.0, *)
+@available(anyAppleOS 27.0, *)
 extension NIOHTTPServerConfiguration.TransportSecurity.MTLSTrustConfiguration {
     /// The supported sources for trust roots.
     fileprivate enum TrustRootsSource: String {
@@ -474,7 +474,7 @@ extension NIOHTTPServerConfiguration.TransportSecurity.MTLSTrustConfiguration {
     }
 }
 
-@available(anyAppleOS 26.0, *)
+@available(anyAppleOS 27.0, *)
 extension CertificateVerificationMode {
     fileprivate init(_ mode: NIOHTTPServerConfiguration.TransportSecurity.MTLSTrustConfiguration.VerificationMode) {
         switch mode {
@@ -485,7 +485,8 @@ extension CertificateVerificationMode {
         }
     }
 }
-@available(anyAppleOS 26.0, *)
+
+@available(anyAppleOS 27.0, *)
 extension NIOHTTPServerConfiguration.ConnectionTimeouts {
     /// Initialize connection timeouts configuration from a config reader.
     ///
@@ -506,4 +507,42 @@ extension NIOHTTPServerConfiguration.ConnectionTimeouts {
     }
 }
 
+@available(anyAppleOS 27.0, *)
+extension NIOHTTPServerConfiguration.TCPConnectionLimits {
+    /// Initialize TCP connection limits from a config reader.
+    ///
+    /// ## Configuration keys:
+    /// - `maxConnections` (int, optional, default: nil): The maximum number of accepted connections that may be open
+    ///   at once.
+    /// - `newConnectionsPerSecond` (int, optional, default: nil): The maximum number of new connections accepted per
+    ///   second. Must be between 1 and 1,000,000,000.
+    /// - `maxConcurrentTLSHandshakes` (int, optional, default: nil): The maximum number of connections that may be
+    ///   performing a TLS handshake at once. When this limit is reached, new connections are immediately closed. Only
+    ///   valid with TLS or mTLS.
+    ///
+    /// - Parameter config: The configuration reader.
+    public init(config: ConfigSnapshotReader) {
+        self.init(
+            maxConnections: config.int(forKey: "maxConnections"),
+            newConnectionsPerSecond: config.int(forKey: "newConnectionsPerSecond"),
+            maxConcurrentTLSHandshakes: config.int(forKey: "maxConcurrentTLSHandshakes")
+        )
+    }
+}
+
+@available(anyAppleOS 27.0, *)
+extension NIOHTTPServerConfiguration.GracefulShutdownConfiguration {
+    /// Initialize a graceful shutdown configuration from a config reader.
+    ///
+    /// ## Configuration keys:
+    /// - `maximumDuration` (int, optional, default: nil): The maximum amount of time (in seconds) that the connection
+    ///   has to close gracefully.
+    ///
+    /// - Parameter config: The configuration reader.
+    public init(config: ConfigSnapshotReader) {
+        self.init(
+            maximumGracefulShutdownDuration: config.int(forKey: "maximumDuration").map { .seconds($0) }
+        )
+    }
+}
 #endif  // Configuration
