@@ -55,7 +55,7 @@ extension NIOHTTPServer {
         /// Over HTTP/3 this can change during the connection's lifetime, when the client migrates the connection to a
         /// new network path. ``withConnectionEventHandler(operation:onEvent:)`` reports each change.
         public var remoteAddress: NIOHTTPServer.SocketAddress? {
-            self.currentRemoteAddress.withLockedValue { $0 }
+            self.eventManager.remoteAddress
         }
 
         /// The local address the connection is bound to, when known.
@@ -68,8 +68,6 @@ extension NIOHTTPServer {
 
         /// Shared by every copy of this context, so that over HTTP/3 the connection's ``ConnectionEventsHandler`` keeps
         /// them all current.
-        private let currentRemoteAddress: NIOLockedValueBox<NIOHTTPServer.SocketAddress?>
-
         private let eventManager: ConnectionEventManager
 
         init(
@@ -79,10 +77,9 @@ extension NIOHTTPServer {
             validatedPeerCertificateChain: X509.ValidatedCertificateChain? = nil
         ) {
             self.httpVersion = httpVersion
-            self.currentRemoteAddress = NIOLockedValueBox(remoteAddress)
             self.localAddress = localAddress
             self.validatedPeerCertificateChain = validatedPeerCertificateChain
-            self.eventManager = ConnectionEventManager()
+            self.eventManager = ConnectionEventManager(remoteAddress: remoteAddress)
         }
 
         /// Runs `operation` while `onEvent` is called for each event that happens on the connection.
@@ -103,8 +100,9 @@ extension NIOHTTPServer {
         /// }
         /// ```
         ///
-        /// `onEvent` is registered before `operation` starts and removed once it finishes, whether it returns or throws,
-        /// so it only hears about events that happen while `operation` is running. Events are not buffered.
+        /// `onEvent` is registered before `operation` starts and removed once it finishes, whether it returns or throws.
+        /// It is first called with the connection's current state, before `operation` starts, and then with each change
+        /// while `operation` is running: there is no need to also read the state from the context. Events are not buffered.
         ///
         /// - Parameters:
         ///   - operation: The work to run, typically the rest of the request handler.
@@ -130,11 +128,6 @@ extension NIOHTTPServer {
 
         /// Applies an `event` received on the connection to this context, then passes it to the registered handlers.
         func connectionEventReceived(_ event: ConnectionEvent) {
-            switch event {
-            case .remoteAddressChanged(let address):
-                self.currentRemoteAddress.withLockedValue { $0 = address }
-            }
-
             self.eventManager.send(event)
         }
     }

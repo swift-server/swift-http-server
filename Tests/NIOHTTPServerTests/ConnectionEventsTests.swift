@@ -73,10 +73,101 @@ struct ConnectionEventsTests {
 
         #expect(
             received.withLockedValue { $0 } == [
+                .remoteAddressChanged(Self.originalAddress),
                 .remoteAddressChanged(Self.migratedAddress),
                 .remoteAddressChanged(Self.secondMigratedAddress),
             ]
         )
+    }
+
+    @available(anyAppleOS 27.0, *)
+    @Test("A handler is first called with the current address, before its operation starts")
+    func handlerIsFirstCalledWithCurrentAddressBeforeOperation() async throws {
+        let context = NIOHTTPServer.ConnectionContext(httpVersion: .http2, remoteAddress: Self.originalAddress)
+        let received = NIOLockedValueBox<[NIOHTTPServer.ConnectionEvent]>([])
+
+        let receivedWhenOperationStarted = await context.withConnectionEventHandler {
+            received.withLockedValue { $0 }
+        } onEvent: { event in
+            received.withLockedValue { $0.append(event) }
+        }
+
+        #expect(receivedWhenOperationStarted == [.remoteAddressChanged(Self.originalAddress)])
+    }
+
+    @available(anyAppleOS 27.0, *)
+    @Test("The first call reflects the address as of registration, not the address the connection started with")
+    func firstCallReflectsAddressAtRegistration() async throws {
+        let context = NIOHTTPServer.ConnectionContext(httpVersion: .http2, remoteAddress: Self.originalAddress)
+        let channel = try Self.makeConnectionChannel(keepingCurrent: context)
+        let received = NIOLockedValueBox<[NIOHTTPServer.ConnectionEvent]>([])
+
+        channel.pipeline.fireUserInboundEventTriggered(
+            NIOHTTPServer.ConnectionEvent.remoteAddressChanged(Self.migratedAddress)
+        )
+        await context.withConnectionEventHandler {
+        } onEvent: { event in
+            received.withLockedValue { $0.append(event) }
+        }
+
+        #expect(received.withLockedValue { $0 } == [.remoteAddressChanged(Self.migratedAddress)])
+    }
+
+    @available(anyAppleOS 27.0, *)
+    @Test("A handler isn't called when the address is unknown")
+    func handlerIsNotCalledWhenAddressIsUnknown() async throws {
+        let context = NIOHTTPServer.ConnectionContext(httpVersion: .http2, remoteAddress: nil)
+        let received = NIOLockedValueBox<[NIOHTTPServer.ConnectionEvent]>([])
+
+        await context.withConnectionEventHandler {
+        } onEvent: { event in
+            received.withLockedValue { $0.append(event) }
+        }
+
+        #expect(received.withLockedValue { $0 }.isEmpty)
+    }
+
+    @available(anyAppleOS 27.0, *)
+    @Test("A handler registered while events are arriving sees every change exactly once, in order")
+    func registrationIsAtomicWithEventDelivery() async throws {
+        let eventCount = 3000
+        let context = NIOHTTPServer.ConnectionContext(
+            httpVersion: .http2,
+            remoteAddress: .ipv4(host: "192.0.2.1", port: 0)
+        )
+        let producerIsDone = NIOLockedValueBox(false)
+        let sequences = NIOLockedValueBox<[[Int]]>([])
+
+        await withTaskGroup(of: Void.self) { group in
+            // Stands in for the QUIC stack, delivering one numbered event after another from another thread.
+            group.addTask {
+                for port in 1...eventCount {
+                    context.connectionEventReceived(.remoteAddressChanged(.ipv4(host: "192.0.2.1", port: port)))
+                    await Task.yield()
+                }
+                producerIsDone.withLockedValue { $0 = true }
+            }
+
+            while !producerIsDone.withLockedValue({ $0 }) {
+                let ports = NIOLockedValueBox<[Int]>([])
+                await context.withConnectionEventHandler {
+                    await Task.yield()
+                } onEvent: { event in
+                    guard case .remoteAddressChanged(let address) = event else { return }
+                    ports.withLockedValue { $0.append(address.port) }
+                }
+                sequences.withLockedValue { $0.append(ports.withLockedValue { $0 }) }
+            }
+        }
+
+        let allSequences = sequences.withLockedValue { $0 }
+        // The events are numbered consecutively, so a handler that missed one, or heard one twice, between its first
+        // call and the end of its operation shows up as a step other than +1.
+        let brokenSequences = allSequences.filter { ports in
+            ports.isEmpty || !zip(ports, ports.dropFirst()).allSatisfy { $1 == $0 + 1 }
+        }
+        #expect(allSequences.count > 1)
+        #expect(brokenSequences.isEmpty, "Saw \(brokenSequences.count) of \(allSequences.count) broken sequences.")
     }
 
     @available(anyAppleOS 27.0, *)
@@ -99,32 +190,45 @@ struct ConnectionEventsTests {
             receivedByOuter.withLockedValue { $0.append(event) }
         }
 
-        #expect(receivedByOuter.withLockedValue { $0 } == [.remoteAddressChanged(Self.migratedAddress)])
-        #expect(receivedByInner.withLockedValue { $0 } == [.remoteAddressChanged(Self.migratedAddress)])
+        #expect(
+            receivedByOuter.withLockedValue { $0 } == [
+                .remoteAddressChanged(Self.originalAddress), .remoteAddressChanged(Self.migratedAddress),
+            ]
+        )
+        #expect(
+            receivedByInner.withLockedValue { $0 } == [
+                .remoteAddressChanged(Self.originalAddress), .remoteAddressChanged(Self.migratedAddress),
+            ]
+        )
     }
 
     @available(anyAppleOS 27.0, *)
-    @Test("A handler does not receive events from before or after its operation")
+    @Test("A handler is only told about the address as of registration and the changes during its operation")
     func handlerIgnoresEventsOutsideItsOperation() async throws {
         let context = NIOHTTPServer.ConnectionContext(httpVersion: .http2, remoteAddress: Self.originalAddress)
         let channel = try Self.makeConnectionChannel(keepingCurrent: context)
         let received = NIOLockedValueBox<[NIOHTTPServer.ConnectionEvent]>([])
 
         channel.pipeline.fireUserInboundEventTriggered(
-            NIOHTTPServer.ConnectionEvent.remoteAddressChanged(Self.originalAddress)
+            NIOHTTPServer.ConnectionEvent.remoteAddressChanged(Self.migratedAddress)
         )
         await context.withConnectionEventHandler {
             channel.pipeline.fireUserInboundEventTriggered(
-                NIOHTTPServer.ConnectionEvent.remoteAddressChanged(Self.migratedAddress)
+                NIOHTTPServer.ConnectionEvent.remoteAddressChanged(Self.secondMigratedAddress)
             )
         } onEvent: { event in
             received.withLockedValue { $0.append(event) }
         }
         channel.pipeline.fireUserInboundEventTriggered(
-            NIOHTTPServer.ConnectionEvent.remoteAddressChanged(Self.secondMigratedAddress)
+            NIOHTTPServer.ConnectionEvent.remoteAddressChanged(Self.originalAddress)
         )
 
-        #expect(received.withLockedValue { $0 } == [.remoteAddressChanged(Self.migratedAddress)])
+        // The change from before the operation isn't replayed as an event, and the one after it isn't delivered.
+        #expect(
+            received.withLockedValue { $0 } == [
+                .remoteAddressChanged(Self.migratedAddress), .remoteAddressChanged(Self.secondMigratedAddress),
+            ]
+        )
     }
 
     @available(anyAppleOS 27.0, *)
@@ -145,7 +249,8 @@ struct ConnectionEventsTests {
             NIOHTTPServer.ConnectionEvent.remoteAddressChanged(Self.migratedAddress)
         )
 
-        #expect(received.withLockedValue { $0 }.isEmpty)
+        // Only the call made when it was registered: the change fired once the operation had thrown isn't delivered.
+        #expect(received.withLockedValue { $0 } == [.remoteAddressChanged(Self.originalAddress)])
     }
 
     @available(anyAppleOS 27.0, *)
@@ -162,21 +267,23 @@ struct ConnectionEventsTests {
     }
 
     @available(anyAppleOS 27.0, *)
-    @Test("The remote address is already updated when a handler is called")
+    @Test("The remote address is already updated when a handler is called, and can be read from it")
     func remoteAddressIsUpdatedBeforeHandlersAreCalled() async throws {
         let context = NIOHTTPServer.ConnectionContext(httpVersion: .http2, remoteAddress: Self.originalAddress)
         let channel = try Self.makeConnectionChannel(keepingCurrent: context)
-        let addressSeenByHandler = NIOLockedValueBox<NIOHTTPServer.SocketAddress?>(nil)
+        let addressesSeenByHandler = NIOLockedValueBox<[NIOHTTPServer.SocketAddress?]>([])
 
         await context.withConnectionEventHandler {
             channel.pipeline.fireUserInboundEventTriggered(
                 NIOHTTPServer.ConnectionEvent.remoteAddressChanged(Self.migratedAddress)
             )
         } onEvent: { _ in
-            addressSeenByHandler.withLockedValue { $0 = context.remoteAddress }
+            // Reading the address from inside a handler mustn't wait for the lock the handler is running under.
+            addressesSeenByHandler.withLockedValue { $0.append(context.remoteAddress) }
         }
 
-        #expect(addressSeenByHandler.withLockedValue { $0 } == Self.migratedAddress)
+        // Once for the call made on registration, and once for the change.
+        #expect(addressesSeenByHandler.withLockedValue { $0 } == [Self.originalAddress, Self.migratedAddress])
     }
 
     @available(anyAppleOS 27.0, *)
@@ -231,7 +338,7 @@ struct ConnectionEventsTests {
                     connectionChannel.pipeline.fireUserInboundEventTriggered(
                         NIOHTTPServer.ConnectionEvent.remoteAddressChanged(Self.migratedAddress)
                     )
-                    let event = await Self.firstEvent(of: events)
+                    let event = await Self.firstEvent(of: events, equalTo: .remoteAddressChanged(Self.migratedAddress))
                     observed.withLockedValue { $0 = (event, requestContext.remoteAddress) }
 
                     try await reader.read { _, _ in }
@@ -301,15 +408,18 @@ struct ConnectionEventsTests {
     }
 
     #if HTTP3
-    /// Returns the first event `events` yields, or `nil` if none arrives within ``deliveryWindow``.
+    /// Returns `expected` once `events` yields it, or `nil` if it doesn't arrive within ``deliveryWindow``.
     @available(anyAppleOS 27.0, *)
     private static func firstEvent(
-        of events: AsyncStream<NIOHTTPServer.ConnectionEvent>
+        of events: AsyncStream<NIOHTTPServer.ConnectionEvent>,
+        equalTo expected: NIOHTTPServer.ConnectionEvent
     ) async -> NIOHTTPServer.ConnectionEvent? {
         await withTaskGroup(of: NIOHTTPServer.ConnectionEvent?.self) { group in
             group.addTask {
-                var iterator = events.makeAsyncIterator()
-                return await iterator.next()
+                for await event in events where event == expected {
+                    return event
+                }
+                return nil
             }
             group.addTask {
                 try? await Task.sleep(for: Self.deliveryWindow)

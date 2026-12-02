@@ -65,12 +65,14 @@ extension HTTPServerCapability {
         /// Runs `operation` while `onEvent` is called for each event that happens on the connection carrying the
         /// request.
         ///
-        /// `onEvent` is registered before `operation` starts and removed once it finishes, so it only hears about
-        /// events that happen while `operation` is running. Events are not buffered.
+        /// `onEvent` is registered before `operation` starts and removed once it finishes. It is first called with the
+        /// connection's current state, before `operation` starts, and then with each change while `operation` is
+        /// running. Events are not buffered.
         ///
         /// - Parameters:
         ///   - operation: The work to run, typically the rest of the request handler.
-        ///   - onEvent: Called with each event that happens on the connection while `operation` is running.
+        ///   - onEvent: Called with the connection's current state, and then with each event that happens on it while
+        ///     `operation` is running.
         /// - Returns: The value returned by `operation`.
         func withConnectionEventHandler<Return, Failure: Error>(
             operation: sending () async throws(Failure) -> Return,

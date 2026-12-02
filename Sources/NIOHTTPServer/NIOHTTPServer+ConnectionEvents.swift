@@ -12,6 +12,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+import NIOConcurrencyHelpers
 import Synchronization
 
 @available(anyAppleOS 27.0, *)
@@ -22,16 +23,19 @@ extension NIOHTTPServer {
     /// ``ConnectionContext/withConnectionEventHandler(operation:onEvent:)``.
     @nonexhaustive
     public enum ConnectionEvent: Sendable, Hashable {
-        /// The peer's address changed.
+        /// The peer's address changed, or is being reported for the first time.
         ///
-        /// Over HTTP/3, a client can migrate its QUIC connection to a new network path (RFC 9000 § 9): for example,
-        /// when it moves from Wi-Fi to cellular, or when a NAT rebinds the port it is reachable on. The associated value
-        /// is the peer's new address, which ``ConnectionContext/remoteAddress`` reports from then on.
+        /// A handler is called with this once when it is registered, with the address the peer has at that point, and
+        /// then again whenever the address changes. Over HTTP/3, a client can migrate its QUIC connection to a new
+        /// network path (RFC 9000 § 9): for example, when it moves from Wi-Fi to cellular, or when a NAT rebinds the
+        /// port it is reachable on. The associated value is the peer's address, which
+        /// ``ConnectionContext/remoteAddress`` reports from then on.
         case remoteAddressChanged(NIOHTTPServer.SocketAddress)
     }
 }
 
-/// Keeps track of the handlers that want to hear about a connection's events, and calls them when an event happens.
+/// Keeps track of the handlers that want to hear about a connection's events, and of the state those events change,
+/// and calls the handlers when an event happens.
 ///
 /// Handlers are called while holding the lock that registering and removing them also takes. A handler is therefore
 /// never running once it has been removed, at the cost of it not being able to register or remove handlers itself.
@@ -63,11 +67,37 @@ final class ConnectionEventManager: Sendable {
     private let handlers = Mutex<[Handler]>([])
     private let nextHandlerID = Atomic<Int>(0)
 
-    /// Registers `handler` to be called with every event from now on, and returns an ID to remove it with.
+    /// The peer's address.
+    ///
+    /// It has a lock of its own so that a handler, which runs while holding the lock of `handlers`, can read it. That
+    /// lock is only ever taken while already holding the lock of `handlers`, or on its own, and never the other way
+    /// round.
+    private let currentRemoteAddress: NIOLockedValueBox<NIOHTTPServer.SocketAddress?>
+
+    init(remoteAddress: NIOHTTPServer.SocketAddress?) {
+        self.currentRemoteAddress = NIOLockedValueBox(remoteAddress)
+    }
+
+    /// The peer's address, when known.
+    var remoteAddress: NIOHTTPServer.SocketAddress? {
+        self.currentRemoteAddress.withLockedValue { $0 }
+    }
+
+    /// Registers `handler`, calls it with the connection's current state, and returns an ID to remove it with. From
+    /// then on it is called with every event.
     func registerHandler(_ handler: sending @escaping (NIOHTTPServer.ConnectionEvent) -> Void) -> Int {
         let id = self.nextHandlerID.wrappingAdd(1, ordering: .relaxed).oldValue
         let registeredHandler = Handler(id: id, handler: handler)
-        self.handlers.withLock { $0.append(registeredHandler) }
+
+        self.handlers.withLock { handlers in
+            // Events are delivered under this same lock, so none can arrive between reading the state and adding the
+            // handler.
+            if let address = self.remoteAddress {
+                registeredHandler(.remoteAddressChanged(address))
+            }
+            handlers.append(registeredHandler)
+        }
+
         return id
     }
 
@@ -78,9 +108,15 @@ final class ConnectionEventManager: Sendable {
         }
     }
 
-    /// Calls every registered handler with `event`, in the order they were registered.
+    /// Applies `event` to the connection's state, then calls every registered handler with it, in the order they were
+    /// registered.
     func send(_ event: NIOHTTPServer.ConnectionEvent) {
         self.handlers.withLock { handlers in
+            switch event {
+            case .remoteAddressChanged(let address):
+                self.currentRemoteAddress.withLockedValue { $0 = address }
+            }
+
             for handler in handlers {
                 handler(event)
             }
