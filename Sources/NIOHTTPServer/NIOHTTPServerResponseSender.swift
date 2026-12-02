@@ -160,7 +160,7 @@ extension NIOHTTPServer.ResponseSender {
                 try await self.writer.write(.body(byteBuffer))
             }
             try await self.writer.write(.end(finalElement))
-            self.writerState.wrapped.withLock { $0.finishedWriting = true }
+            self.exchangeState.recordEnd()
         }
 
         public consuming func finish(
