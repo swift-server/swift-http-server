@@ -89,7 +89,7 @@ extension NIOHTTPServer.RequestContext: HTTPServerCapability.ConnectionEvents {
     ///
     /// See ``NIOHTTPServer/ConnectionContext/withConnectionEventHandler(operation:onEvent:)`` for details.
     public func withConnectionEventHandler<Return, Failure: Error>(
-        operation: sending () async throws(Failure) -> Return,
+        operation: () async throws(Failure) -> Return,
         onEvent: sending (NIOHTTPServer.ConnectionEvent) -> Void
     ) async throws(Failure) -> Return {
         try await self.connectionContext.withConnectionEventHandler(operation: operation, onEvent: onEvent)

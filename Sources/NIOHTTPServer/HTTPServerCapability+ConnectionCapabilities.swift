@@ -75,7 +75,7 @@ extension HTTPServerCapability {
         ///     `operation` is running.
         /// - Returns: The value returned by `operation`.
         func withConnectionEventHandler<Return, Failure: Error>(
-            operation: sending () async throws(Failure) -> Return,
+            operation: () async throws(Failure) -> Return,
             onEvent: sending (NIOHTTPServer.ConnectionEvent) -> Void
         ) async throws(Failure) -> Return
     }

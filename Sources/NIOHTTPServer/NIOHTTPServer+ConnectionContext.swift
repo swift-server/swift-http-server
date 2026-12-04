@@ -109,11 +109,24 @@ extension NIOHTTPServer {
         ///   - onEvent: Called with each event that happens on the connection while `operation` is running.
         /// - Returns: The value returned by `operation`.
         public func withConnectionEventHandler<Return, Failure: Error>(
+            operation: () async throws(Failure) -> Return,
+            onEvent: sending (ConnectionEvent) -> Void
+        ) async throws(Failure) -> Return {
+            // The method below needs `operation` to be `sending`, because the compiler wrongly
+            // treats the closure it passes to `withoutActuallyEscaping` as nonisolated, and so
+            // refuses to let it call a closure that isn't. It doesn't actually run anywhere other
+            // than the isolation domain where this method was called, so `operation` does not need
+            // the `sending` requirement.
+            nonisolated(unsafe) let operation = operation
+            return try await self.withEventHandlerRegistered(operation: unsafe operation, onEvent: onEvent)
+        }
+
+        private func withEventHandlerRegistered<Return, Failure: Error>(
             operation: sending () async throws(Failure) -> Return,
             onEvent: sending (ConnectionEvent) -> Void
         ) async throws(Failure) -> Return {
             // `onEvent` is stored while `operation` runs, but is guaranteed to be removed again before this method
-            // returns, so it doesn't really escape.
+            // returns, so it doesn't really escape: `withoutActuallyEscaping` checks that at runtime.
             try await withoutActuallyEscaping(onEvent) { (onEvent) async throws(Failure) -> Return in
                 // The compiler can't tell that nothing else uses this copy of `onEvent`, but it was
                 // received as `sending`, so it's safe.

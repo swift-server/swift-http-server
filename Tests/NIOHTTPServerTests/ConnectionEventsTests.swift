@@ -267,6 +267,17 @@ struct ConnectionEventsTests {
     }
 
     @available(anyAppleOS 27.0, *)
+    @Test("An actor-isolated caller can use its isolated state in the operation, which runs on that actor")
+    func operationCanUseActorIsolatedState() async throws {
+        let context = NIOHTTPServer.ConnectionContext(httpVersion: .http2, remoteAddress: Self.originalAddress)
+        let caller = IsolatedCaller()
+
+        let count = await caller.runOperation(on: context)
+
+        #expect(count == 1)
+    }
+
+    @available(anyAppleOS 27.0, *)
     @Test("The remote address is already updated when a handler is called, and can be read from it")
     func remoteAddressIsUpdatedBeforeHandlersAreCalled() async throws {
         let context = NIOHTTPServer.ConnectionContext(httpVersion: .http2, remoteAddress: Self.originalAddress)
@@ -448,6 +459,23 @@ struct ConnectionEventsTests {
                 if case .end = part { break }
             }
         }
+    }
+}
+
+/// An actor whose isolated state is used by an operation run through `withConnectionEventHandler`.
+@available(anyAppleOS 27.0, *)
+private actor IsolatedCaller {
+    private var count = 0
+
+    func runOperation(on context: NIOHTTPServer.ConnectionContext) async -> Int {
+        await context.withConnectionEventHandler {
+            // Traps if this isn't running on this actor.
+            self.preconditionIsolated()
+            self.count += 1
+        } onEvent: { _ in
+        }
+
+        return self.count
     }
 }
 
