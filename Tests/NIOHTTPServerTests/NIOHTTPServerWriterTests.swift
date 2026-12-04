@@ -96,6 +96,78 @@ struct NIOHTTPServerWriterTests {
         #expect(trailer == .end(self.trailerSampleTwo))
     }
 
+    @Test("Write multiple body elements from raw spans")
+    @available(anyAppleOS 27.0, *)
+    func testWriteRawSpans() async throws {
+        let (writer, sink) = NIOAsyncChannelOutboundWriter<HTTPResponsePart>.makeTestingWriter()
+        let state = NIOHTTPServer.ExchangeState()
+        var responseWriter = NIOHTTPServer.ResponseSender.Writer(
+            writer: writer,
+            exchangeState: .init(state: state)
+        )
+
+        let first: [UInt8] = [self.bodySampleOne]
+        let second: [UInt8] = [self.bodySampleTwo, self.bodySampleOne]
+        try await responseWriter.write(first.span.bytes)
+        try await responseWriter.write(second.span.bytes)
+
+        // Writing borrows the bytes and must not conclude the response.
+        #expect(!state.finishedWriting)
+        try await responseWriter.finish(trailer: self.trailerSampleOne)
+        #expect(state.finishedWriting)
+
+        var responseIterator = sink.makeAsyncIterator()
+        #expect(await responseIterator.next() == .body(.init(bytes: first)))
+        #expect(await responseIterator.next() == .body(.init(bytes: second)))
+        #expect(await responseIterator.next() == .end(self.trailerSampleOne))
+    }
+
+    @Test("Finish from a raw span concludes the writer", arguments: [0, 2, 65536], [false, true])
+    @available(anyAppleOS 27.0, *)
+    func testFinishRawSpan(byteCount: Int, includeTrailers: Bool) async throws {
+        let (writer, sink) = NIOAsyncChannelOutboundWriter<HTTPResponsePart>.makeTestingWriter()
+        let state = NIOHTTPServer.ExchangeState()
+        let responseWriter = NIOHTTPServer.ResponseSender.Writer(
+            writer: writer,
+            exchangeState: .init(state: state)
+        )
+        let trailers: HTTPFields? = includeTrailers ? self.trailerSampleOne : nil
+        let body = [UInt8](repeating: 97, count: byteCount)
+
+        #expect(!state.finishedWriting)
+        try await responseWriter.finish(bytes: body.span.bytes, finalElement: trailers)
+        #expect(state.finishedWriting)
+
+        // An empty span must not produce a body part: the end is the very next element.
+        var responseIterator = sink.makeAsyncIterator()
+        if byteCount > 0 {
+            #expect(await responseIterator.next() == .body(ByteBuffer(bytes: body)))
+        }
+        #expect(await responseIterator.next() == .end(trailers))
+    }
+
+    @Test("Raw span writes interleave with container writes")
+    @available(anyAppleOS 27.0, *)
+    func testRawSpanAndContainerWritesInterleave() async throws {
+        let (writer, sink) = NIOAsyncChannelOutboundWriter<HTTPResponsePart>.makeTestingWriter()
+        var responseWriter = NIOHTTPServer.ResponseSender.Writer(
+            writer: writer,
+            exchangeState: .init(state: .init())
+        )
+
+        let spanBytes: [UInt8] = [self.bodySampleOne]
+        var buffer = UniqueArray<UInt8>(copying: [self.bodySampleTwo])
+        try await responseWriter.write(spanBytes.span.bytes)
+        try await responseWriter.write(buffer: &buffer)
+        try await responseWriter.finish(bytes: spanBytes.span.bytes, finalElement: nil)
+
+        var responseIterator = sink.makeAsyncIterator()
+        #expect(await responseIterator.next() == .body(.init(bytes: [self.bodySampleOne])))
+        #expect(await responseIterator.next() == .body(.init(bytes: [self.bodySampleTwo])))
+        #expect(await responseIterator.next() == .body(.init(bytes: [self.bodySampleOne])))
+        #expect(await responseIterator.next() == .end(nil))
+    }
+
     #if UnstableHTTPDatagrams
     @Test("takeDatagramWriter vends no datagram writer when not available")
     @available(anyAppleOS 27.0, *)
