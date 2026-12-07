@@ -362,7 +362,7 @@ public struct NIOHTTPServer: HTTPServer {
         return true
     }
 
-    #if HTTP3 && UnstableHTTPDatagrams
+    #if UnstableHTTPDatagrams
     func invokeDatagramsEnabledHandler<Handler: HTTPServerRequestHandler>(
         request: HTTPRequest,
         requestContext: RequestContext,
@@ -394,7 +394,7 @@ public struct NIOHTTPServer: HTTPServer {
             handler: handler
         )
     }
-    #endif  // HTTP3 && UnstableHTTPDatagrams
+    #endif  // UnstableHTTPDatagrams
 
     /// Invokes the request handler for an HTTP/2 or HTTP/3 stream.
     func invokeHandler<Handler: HTTPServerRequestHandler>(

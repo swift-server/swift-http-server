@@ -12,7 +12,7 @@
 //
 //===----------------------------------------------------------------------===//
 
-#if HTTP3 && UnstableHTTPDatagrams
+#if UnstableHTTPDatagrams
 
 public import BasicContainers
 public import HTTPAPIs
@@ -101,4 +101,4 @@ extension NIOHTTPServer.DatagramReader: Sendable {}
 @available(*, unavailable)
 extension NIOHTTPServer.DatagramWriter: Sendable {}
 
-#endif  // HTTP3 && UnstableHTTPDatagrams
+#endif  // UnstableHTTPDatagrams
