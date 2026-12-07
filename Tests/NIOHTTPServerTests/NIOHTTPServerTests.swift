@@ -33,7 +33,7 @@ import X509
 @testable import NIOHTTPServer
 
 #if HTTP3
-@_spi(HTTP3AsyncInterface) import NIOHTTP3
+import NIOHTTP3
 import NIOQUIC
 #endif
 
@@ -181,6 +181,33 @@ struct NIOHTTPServerTests {
 
         // The listener has gone away with the server task, so the socket file must not be left behind.
         #expect(!FileManager.default.fileExists(atPath: socketPath))
+    }
+
+    @available(anyAppleOS 27.0, *)
+    @Test("Request context reports the HTTP version", arguments: NIOHTTPServer.HTTPVersion.allCases)
+    func testRequestContextHTTPVersion(httpVersion: NIOHTTPServer.HTTPVersion) async throws {
+        let (server, clientConfiguration) = try TestHelpers.makeServerAndClientConfiguration(
+            for: httpVersion,
+            clientLogger: self.clientLogger,
+            serverLogger: self.serverLogger
+        )
+
+        try await TestHelpers.withClientServerRequestChannel(
+            clientConfiguration: clientConfiguration,
+            server: server,
+            serverHandler: HTTPServerClosureRequestHandler { request, requestContext, reader, responseWriter in
+                #expect(requestContext.httpVersion == httpVersion)
+                try await responseWriter.sendAndFinish(.init(status: .ok))
+            }
+        ) { _, inbound, outbound in
+            try await outbound.write(.testHead(method: .get, for: httpVersion))
+            try await outbound.write(.end(nil))
+
+            var iterator = inbound.makeAsyncIterator()
+            while let part = try await iterator.next() {
+                if case .end = part { break }
+            }
+        }
     }
 
     @available(anyAppleOS 27.0, *)

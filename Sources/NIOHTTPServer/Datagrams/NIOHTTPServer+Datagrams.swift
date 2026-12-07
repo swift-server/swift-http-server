@@ -12,7 +12,7 @@
 //
 //===----------------------------------------------------------------------===//
 
-#if HTTP3 && UnstableHTTPDatagrams
+#if UnstableHTTPDatagrams
 
 public import BasicContainers
 public import HTTPAPIs
@@ -45,7 +45,8 @@ extension NIOHTTPServer {
         ) async throws(EitherError<ReadFailure, Failure>) -> Return {
             let payload = await self.iterator.next(isolation: #isolation)
 
-            self.buffer.removeAll(keepingCapacity: true)
+            // `removeAll` preserves the buffer's capacity.
+            self.buffer.removeAll()
             let finalElement: Void?
             if let payload {
                 self.buffer.reserveCapacity(payload.readableBytes)
@@ -100,4 +101,4 @@ extension NIOHTTPServer.DatagramReader: Sendable {}
 @available(*, unavailable)
 extension NIOHTTPServer.DatagramWriter: Sendable {}
 
-#endif  // HTTP3 && UnstableHTTPDatagrams
+#endif  // UnstableHTTPDatagrams

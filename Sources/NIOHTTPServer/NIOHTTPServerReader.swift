@@ -20,31 +20,24 @@ import Synchronization
 @available(anyAppleOS 27.0, *)
 extension NIOHTTPServer {
     public struct Reader: AsyncReader, ~Copyable {
-        final class ReaderState: Sendable {
-            struct Wrapped: ~Copyable {
-                var finishedReading: Bool = false
+        typealias Iterator = NIOAsyncChannelInboundStream<HTTPRequestPart>.AsyncIterator
 
-                /// The iterator. Initially populated from the channel; taken by the
-                /// body reader at construction time and returned by it once request
-                /// `.end` has been observed (for HTTP/1.1 keep-alive recovery).
-                var iterator:
-                    Disconnected<
-                        NIOAsyncChannelInboundStream<HTTPRequestPart>.AsyncIterator?
-                    >
-            }
+        /// The reader's state.
+        enum State: ~Copyable {
+            /// We are reading request body part(s) and waiting for the request `.end`.
+            case reading(Reading)
 
-            let wrapped: Mutex<Wrapped>
+            /// We have seen the request `.end` part.
+            case finished
 
-            init(iterator: consuming sending NIOAsyncChannelInboundStream<HTTPRequestPart>.AsyncIterator) {
-                self.wrapped = .init(.init(iterator: Disconnected(value: iterator)))
-            }
+            /// The underlying stream ended or threw an error before request `.end` was observed.
+            case failed(any Error)
 
-            /// Takes the iterator out of the state. Returns the iterator if present,
-            /// or `nil` if it's already been taken (e.g. by the body reader).
-            func takeIterator() -> sending NIOAsyncChannelInboundStream<HTTPRequestPart>.AsyncIterator? {
-                self.wrapped.withLock { state in
-                    state.iterator.swap(newValue: nil)
-                }
+            struct Reading: ~Copyable {
+                var iterator: Iterator
+
+                /// Records that we saw the request `.end`, and releases the iterator.
+                var exchangeState: NIOHTTPServer.ExchangeState.RequestHandle
             }
         }
 
@@ -56,37 +49,39 @@ extension NIOHTTPServer {
 
         public typealias ReadFailure = any Error
 
-        var state: ReaderState
-
-        /// The iterator that provides HTTP request parts from the underlying channel.
-        /// Taken from `state` at construction; returned to `state` when this reader
-        /// observes request `.end` so the outer request loop can recover it for
-        /// HTTP/1.1 keep-alive.
-        private var iterator: NIOAsyncChannelInboundStream<HTTPRequestPart>.AsyncIterator?
+        private var state: State
 
         /// A reusable buffer handed to the body closure on each call to ``read(body:)``.
         /// Reusing it across calls preserves the allocation; the buffer is cleared
         /// (while keeping its capacity) at the start of every read.
         private var buffer: UniqueArray<UInt8>
 
-        /// Initializes a new request body reader, taking the iterator from the shared `ReaderState`.
-        init(readerState: ReaderState) {
-            self.state = readerState
-            self.iterator = readerState.takeIterator()
+        /// Initializes a new request body reader.
+        ///
+        /// - Parameters:
+        ///   - iterator: The iterator that yields HTTP request parts.
+        ///   - exchangeState: The reader's access to the request-response exchange state.
+        init(
+            iterator: consuming sending Iterator,
+            exchangeState: consuming NIOHTTPServer.ExchangeState.RequestHandle
+        ) {
+            self.state = .reading(.init(iterator: iterator, exchangeState: exchangeState))
             self.buffer = UniqueArray<UInt8>()
         }
 
-        #if HTTP3 && UnstableHTTPDatagrams
+        #if UnstableHTTPDatagrams
         /// The unreliable datagram reader, present when the underlying transport is capable of reading/writing
         /// unreliable datagrams.
         private var datagramStreamFuture: EventLoopFuture<HTTP3UnreliableDatagramStream>?
 
         /// Initializes a new request body reader that can also vend an unreliable datagram reader if the underlying
         /// transport supports unreliable datagrams.
-        init(readerState: ReaderState, datagramStreamFuture: EventLoopFuture<HTTP3UnreliableDatagramStream>? = nil) {
-            self.state = readerState
-            self.iterator = readerState.takeIterator()
-            self.buffer = UniqueArray<UInt8>()
+        init(
+            iterator: consuming sending Iterator,
+            exchangeState: consuming NIOHTTPServer.ExchangeState.RequestHandle,
+            datagramStreamFuture: EventLoopFuture<HTTP3UnreliableDatagramStream>?
+        ) {
+            self.init(iterator: iterator, exchangeState: exchangeState)
             self.datagramStreamFuture = datagramStreamFuture
         }
         #endif
@@ -94,15 +89,17 @@ extension NIOHTTPServer {
         public mutating func read<Return: ~Copyable, Failure: Error>(
             body: (inout Buffer, consuming HTTPFields??) async throws(Failure) -> Return
         ) async throws(EitherError<ReadFailure, Failure>) -> Return {
-            let requestPart: HTTPRequestPart?
+            let requestPart: HTTPRequestPart
             do {
-                requestPart = try await self.iterator?.next(isolation: #isolation)
+                requestPart = try await self.state.nextRequestPart(isolation: #isolation)
             } catch {
                 throw .first(error)
             }
 
             let trailerFields: HTTPFields??
-            self.buffer.removeAll(keepingCapacity: true)
+
+            // `removeAll` preserves the buffer's capacity.
+            self.buffer.removeAll()
             switch requestPart {
             case .head:
                 fatalError()
@@ -111,17 +108,7 @@ extension NIOHTTPServer {
                 self.buffer.append(copying: element.readableBytesUInt8Span)
                 trailerFields = nil
             case .end(let trailer):
-                // Move the iterator back into ReaderState so the outer request
-                // loop can recover it for the next request on the same connection
-                // (HTTP/1.1 keep-alive).
-                nonisolated(unsafe) let iter = self.iterator.take()
-                self.state.wrapped.withLock { state in
-                    state.finishedReading = true
-                    _ = unsafe state.iterator.swap(newValue: iter)
-                }
                 trailerFields = trailer
-            case .none:
-                throw .first(RequestBodyReadError.streamEndedBeforeReceivingRequestEnd)
             }
 
             do {
@@ -133,10 +120,68 @@ extension NIOHTTPServer {
     }
 }
 
+@available(anyAppleOS 27.0, *)
+extension NIOHTTPServer.Reader.State {
+    /// Reads the next request part from the iterator and transitions the state accordingly.
+    ///
+    /// - Throws:
+    ///   - ``RequestBodyReadError/readAfterRequestEnd`` if request `.end` has already been seen, or;
+    ///   - ``RequestBodyReadError/streamEnded`` if the stream ends before request `.end`, or;
+    ///   - the error thrown by the iterator.
+    ///
+    ///    Once in the failed state, every subsequent call rethrows the same error.
+    mutating func nextRequestPart(isolation actor: isolated (any Actor)?) async throws -> HTTPRequestPart {
+        switch consume self {
+        case .reading(var reading):
+            let requestPart: HTTPRequestPart?
+            do {
+                requestPart = try await reading.iterator.next(isolation: actor)
+            } catch {
+                self = .failed(error)
+                throw error
+            }
+
+            guard let requestPart else {
+                // The stream ended before we got a request end part.
+                self = .failed(RequestBodyReadError.streamEnded)
+
+                throw RequestBodyReadError.streamEnded
+            }
+
+            switch requestPart {
+            case .head:
+                // The head part should have already been read from the iterator before it was given to `Reader`.
+                fatalError()
+
+            case .body:
+                self = .reading(reading)
+
+            case .end:
+                self = .finished
+
+                // Record that we've finished reading. For an HTTP/1.1 exchange, this moves the iterator back into the
+                // exchange state so the request loop can recover it for the next request on the same connection. For
+                // other exchanges, it drops the iterator.
+                nonisolated(unsafe) let iterator = reading.iterator
+                unsafe reading.exchangeState.recordEnd(releasing: iterator)
+            }
+            return requestPart
+
+        case .finished:
+            self = .finished
+            throw RequestBodyReadError.readAfterRequestEnd
+
+        case .failed(let error):
+            self = .failed(error)
+            throw error
+        }
+    }
+}
+
 @available(*, unavailable)
 extension NIOHTTPServer.Reader: Sendable {}
 
-#if HTTP3 && UnstableHTTPDatagrams
+#if UnstableHTTPDatagrams
 @available(anyAppleOS 27.0, *)
 extension NIOHTTPServer.Reader {
     /// Returns the unreliable datagram reader for this stream, if both the server and the client have advertised
@@ -162,4 +207,4 @@ extension NIOHTTPServer.Reader {
         }
     }
 }
-#endif  // HTTP3 && UnstableHTTPDatagrams
+#endif  // UnstableHTTPDatagrams

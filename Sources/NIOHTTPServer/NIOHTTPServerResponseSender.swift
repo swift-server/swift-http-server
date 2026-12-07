@@ -20,29 +20,30 @@ import Synchronization
 extension NIOHTTPServer {
     public struct ResponseSender: HTTPResponseSender, ~Copyable {
         let writer: NIOAsyncChannelOutboundWriter<HTTPResponsePart>
-        let writerState: WriterState
+        /// The response sender's access to the request-response exchange state.
+        let exchangeState: NIOHTTPServer.ExchangeState.ResponseHandle
 
         // Initializes a new response sender.
         init(
             writer: NIOAsyncChannelOutboundWriter<HTTPResponsePart>,
-            writerState: WriterState
+            exchangeState: consuming NIOHTTPServer.ExchangeState.ResponseHandle
         ) {
             self.writer = writer
-            self.writerState = writerState
+            self.exchangeState = exchangeState
         }
 
-        #if HTTP3 && UnstableHTTPDatagrams
+        #if UnstableHTTPDatagrams
         private var datagramStreamFuture: EventLoopFuture<HTTP3UnreliableDatagramStream>?
 
         /// Initializes a response sender that can also vend an unreliable datagram writer if the underlying transport
         /// supports unreliable datagrams.
         init(
             writer: NIOAsyncChannelOutboundWriter<HTTPResponsePart>,
-            writerState: WriterState,
+            exchangeState: consuming NIOHTTPServer.ExchangeState.ResponseHandle,
             datagramStreamFuture: EventLoopFuture<HTTP3UnreliableDatagramStream>? = nil
         ) {
             self.writer = writer
-            self.writerState = writerState
+            self.exchangeState = exchangeState
             self.datagramStreamFuture = datagramStreamFuture
         }
         #endif
@@ -56,21 +57,21 @@ extension NIOHTTPServer {
             precondition(response.status.kind != .informational)
             try await self.writer.write(.head(response))
 
-            #if HTTP3 && UnstableHTTPDatagrams
+            #if UnstableHTTPDatagrams
             return Writer(
                 writer: self.writer,
-                writerState: self.writerState,
+                exchangeState: self.exchangeState,
                 datagramStreamFuture: self.datagramStreamFuture
             )
             #else
-            return Writer(writer: self.writer, writerState: self.writerState)
+            return Writer(writer: self.writer, exchangeState: self.exchangeState)
             #endif
         }
 
         public consuming func sendAndFinish<Buffer>(
             _ response: HTTPResponse,
             buffer: inout Buffer,
-            trailer: HTTPFields?
+            trailer: HTTPFields? = nil
         ) async throws where Buffer: RangeReplaceableContainer, Buffer.Element == UInt8, Buffer: ~Copyable {
             precondition(response.status.kind != .informational)
             if buffer.isEmpty {
@@ -79,21 +80,13 @@ extension NIOHTTPServer {
                 let body = ByteBuffer(draining: &buffer)
                 try await self.writer.write(contentsOf: [.head(response), .body(body), .end(trailer)])
             }
-            self.writerState.wrapped.withLock { $0.finishedWriting = true }
+            self.exchangeState.recordEnd()
         }
     }
 }
 
 @available(anyAppleOS 27.0, *)
 extension NIOHTTPServer.ResponseSender {
-    final class WriterState: Sendable {
-        struct Wrapped: ~Copyable {
-            var finishedWriting: Bool = false
-        }
-
-        let wrapped: Mutex<Wrapped> = .init(.init())
-    }
-
     public struct Writer: CallerAsyncWriter, ~Copyable {
         public typealias WriteElement = UInt8
 
@@ -104,27 +97,28 @@ extension NIOHTTPServer.ResponseSender {
         /// The underlying NIO writer for HTTP response parts.
         let writer: NIOAsyncChannelOutboundWriter<HTTPResponsePart>
 
-        let writerState: WriterState
+        /// The response sender's access to the exchange state.
+        let exchangeState: NIOHTTPServer.ExchangeState.ResponseHandle
 
         init(
             writer: NIOAsyncChannelOutboundWriter<HTTPResponsePart>,
-            writerState: WriterState
+            exchangeState: consuming NIOHTTPServer.ExchangeState.ResponseHandle
         ) {
             self.writer = writer
-            self.writerState = writerState
+            self.exchangeState = exchangeState
         }
 
-        #if HTTP3 && UnstableHTTPDatagrams
+        #if UnstableHTTPDatagrams
         /// The unreliable datagram writer, present when the underlying transport supports unreliable datagrams.
         private var datagramStreamFuture: EventLoopFuture<HTTP3UnreliableDatagramStream>?
 
         init(
             writer: NIOAsyncChannelOutboundWriter<HTTPResponsePart>,
-            writerState: WriterState,
+            exchangeState: consuming NIOHTTPServer.ExchangeState.ResponseHandle,
             datagramStreamFuture: EventLoopFuture<HTTP3UnreliableDatagramStream>? = nil
         ) {
             self.writer = writer
-            self.writerState = writerState
+            self.exchangeState = exchangeState
             self.datagramStreamFuture = datagramStreamFuture
         }
         #endif
@@ -143,10 +137,10 @@ extension NIOHTTPServer.ResponseSender {
                 try await self.writer.write(.body(ByteBuffer(draining: &buffer)))
             }
             try await self.writer.write(.end(finalElement))
-            self.writerState.wrapped.withLock { $0.finishedWriting = true }
+            self.exchangeState.recordEnd()
         }
 
-        #if HTTP3 && UnstableHTTPDatagrams
+        #if UnstableHTTPDatagrams
         /// Returns the unreliable datagram writer for this stream, if both the server and the client have advertised
         /// support for receiving datagrams.
         ///
@@ -168,7 +162,7 @@ extension NIOHTTPServer.ResponseSender {
                 return nil
             }
         }
-        #endif  // HTTP3 && UnstableHTTPDatagrams
+        #endif  // UnstableHTTPDatagrams
     }
 }
 

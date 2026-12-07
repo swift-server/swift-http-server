@@ -135,11 +135,13 @@ extension QUICConfiguration {
         caPath: String?,
         maxDatagramFrameSize: Int = 65535
     ) -> QUICConfiguration {
-        QUICConfiguration.client(
+        var configuration = QUICConfiguration.forClient(
             verificationConfiguration: .x509Certificates(trustRootsFilePath: caPath),
-            applicationProtocols: [NIOHTTPServer.HTTPVersion.http3.alpnIdentifier],
-            maxDatagramFrameSize: maxDatagramFrameSize
+            applicationProtocols: [NIOHTTPServer.HTTPVersion.http3.alpnIdentifier]
         )
+        configuration.maxDatagramFrameSize = maxDatagramFrameSize
+
+        return configuration
     }
 }
 #endif
@@ -332,7 +334,7 @@ struct TestHelpers {
         }
     }
 
-    #if HTTP3 && UnstableHTTPDatagrams
+    #if UnstableHTTPDatagrams
     static func withHTTP3ClientServerConnectionAndRequestChannel(
         clientConfiguration: TestClientConnection.Configuration,
         server: NIOHTTPServer,
@@ -359,19 +361,17 @@ struct TestHelpers {
             }
         }
     }
-    #endif  // HTTP3 && UnstableHTTPDatagrams
+    #endif  // UnstableHTTPDatagrams
 
-    /// Reads from `responseStream` and asserts each part matches the expected head, body, and trailers in order.
+    /// Reads from `responseIterator` and asserts each part matches the expected head, body, and trailers in order.
     static func validateResponse(
-        _ responseStream: NIOAsyncChannelInboundStream<HTTPResponsePart>,
+        _ responseIterator: inout NIOAsyncChannelInboundStream<HTTPResponsePart>.AsyncIterator,
         expectedHead: [HTTPResponse],
         expectedBody: [ByteBuffer],
         expectedTrailers: HTTPFields? = nil,
         expectStreamEnd: Bool = true,
         sourceLocation: SourceLocation = #_sourceLocation
     ) async throws {
-        var responseIterator = responseStream.makeAsyncIterator()
-
         for expectedHeadPart in expectedHead {
             let headResponsePart = try await responseIterator.next()
             try #require(headResponsePart == .head(expectedHeadPart), sourceLocation: sourceLocation)
@@ -392,6 +392,27 @@ struct TestHelpers {
                 sourceLocation: sourceLocation
             )
         }
+    }
+
+    /// Reads from `responseStream` and asserts each part matches the expected head, body, and trailers in order.
+    static func validateResponse(
+        _ responseStream: NIOAsyncChannelInboundStream<HTTPResponsePart>,
+        expectedHead: [HTTPResponse],
+        expectedBody: [ByteBuffer],
+        expectedTrailers: HTTPFields? = nil,
+        expectStreamEnd: Bool = true,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) async throws {
+        var responseIterator = responseStream.makeAsyncIterator()
+
+        try await Self.validateResponse(
+            &responseIterator,
+            expectedHead: expectedHead,
+            expectedBody: expectedBody,
+            expectedTrailers: expectedTrailers,
+            expectStreamEnd: expectStreamEnd,
+            sourceLocation: sourceLocation
+        )
     }
 
     /// Reads the full request body and trailers from `reader`, then sends a `200 OK` response echoing them back.
@@ -529,7 +550,7 @@ extension TestHelpers {
         return (server, clientConfiguration)
     }
 
-    #if HTTP3 && UnstableHTTPDatagrams
+    #if UnstableHTTPDatagrams
     /// Reads the next datagram from `reader`, returning its bytes, or `nil` if the datagram stream has ended.
     static func readDatagram(_ reader: inout NIOHTTPServer.DatagramReader) async throws -> [UInt8]? {
         var bytes: [UInt8] = []
@@ -546,7 +567,7 @@ extension TestHelpers {
 
         return hasEnded ? nil : bytes
     }
-    #endif  // HTTP3 && UnstableHTTPDatagrams
+    #endif  // UnstableHTTPDatagrams
 }
 
 @available(anyAppleOS 27.0, *)
