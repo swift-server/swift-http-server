@@ -19,7 +19,7 @@ jobs:
         Release-Build: swift build -c release
       linux_version_overrides: |
         default: --explicit-target-dependency-import-check error -Xswiftc -require-explicit-sendable
-      linux_env_vars: '{"SWIFT_CERTIFICATES_ALLOW_SWIFT_CRYPTO_BETA":"1", "ENABLE_ALL_TRAITS":"1"}'
+      linux_env_vars: '{"ENABLE_ALL_TRAITS":"1"}'
       enable_macos: false
       enable_macos_swiftly: false
       enable_windows: false
