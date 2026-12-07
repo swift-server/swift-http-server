@@ -15,6 +15,7 @@
 import NIOConcurrencyHelpers
 import NIOCore
 import NIOPosix
+import SystemPackage
 
 enum ListeningAddressError: CustomStringConvertible, Error {
     case addressOrPortNotAvailable
@@ -145,7 +146,7 @@ extension NIOHTTPServer.SocketAddress {
 
         case .unixDomainSocket:
             guard let pathname = address?.pathname else { throw .pathnameNotAvailable }
-            self.init(base: .unixDomainSocket(path: pathname))
+            self.init(base: .unixDomainSocket(path: FilePath(pathname)))
 
         case nil:
             throw .addressOrPortNotAvailable

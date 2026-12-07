@@ -115,13 +115,13 @@ struct HTTP3ConfigurationTests {
     func addingHTTP3ToUnixDomainSocketConfigurationFails() async throws {
         _ = try TestHelpers.makeTLSServerConfiguration(
             supportedHTTPVersions: [.http1_1, .http2],
-            bindTargetsOverride: [.unixDomainSocket(path: "/tmp/http3-setter.sock")]
+            bindTargets: [.unixDomainSocket(path: "/tmp/http3-setter.sock")]
         )
 
         await #expect(processExitsWith: .failure) {
             var (configuration, _) = try TestHelpers.makeTLSServerConfiguration(
                 supportedHTTPVersions: [.http1_1, .http2],
-                bindTargetsOverride: [.unixDomainSocket(path: "/tmp/http3-setter.sock")]
+                bindTargets: [.unixDomainSocket(path: "/tmp/http3-setter.sock")]
             )
             configuration.supportedHTTPVersions.insert(.http3(config: .defaults))
         }

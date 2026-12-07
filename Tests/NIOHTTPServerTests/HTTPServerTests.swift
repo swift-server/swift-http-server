@@ -84,24 +84,16 @@ struct HTTPServerTests {
             )
         )
 
-        try await withThrowingTaskGroup { group in
-            group.addTask {
-                try await server.serve { request, context, reader, responseSender in
-                    let responseWriter = try await responseSender.send(HTTPResponse(status: .ok))
-                    var buffer = UniqueArray<UInt8>()
-                    try await responseWriter.finish(buffer: &buffer, finalElement: nil)
-                }
-            }
-
-            // Wait until the server is bound; the socket file must exist while it is listening.
-            _ = try await server.listeningAddresses
+        // The socket file must exist while the server is listening.
+        try await TestHelpers.withServer(
+            server: server,
+            serverHandler: HTTPServerClosureRequestHandler { _, _, _, _ in }
+        ) { address in
+            #expect(address.unixDomainSocketPath == filePath)
             #expect(FileManager.default.fileExists(atPath: socketPath))
-
-            // Shutting the server down should release the socket by removing its file.
-            group.cancelAll()
         }
 
-        // The task group only returns once `serve` has fully unwound, so every listening socket has been closed.
+        // `withServer` only returns once `serve` has fully unwound, so every listening socket has been closed.
         // Closing a bound unix domain socket is what removes the socket file: NIO's `ServerSocket` unlinks the path
         // on close, so the server does not have to unlink it itself.
         #expect(!FileManager.default.fileExists(atPath: socketPath))

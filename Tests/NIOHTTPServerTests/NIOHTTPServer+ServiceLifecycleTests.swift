@@ -376,7 +376,7 @@ struct NIOHTTPServiceLifecycleTests {
         // Configure two listeners. We want to test whether graceful shutdown works independently on each listener.
         let (serverConfiguration, trustRootsPEMPath) = try TestHelpers.makeTLSServerConfiguration(
             supportedHTTPVersions: [.http1_1, .http2],
-            concurrentListeners: 2
+            bindTargets: TestHelpers.makeLoopbackBindTargets(count: 2)
         )
         let server = NIOHTTPServer(logger: self.serverLogger, configuration: serverConfiguration)
 

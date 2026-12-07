@@ -137,7 +137,7 @@ struct NIOHTTPServerTests {
             for: httpVersion,
             clientLogger: self.clientLogger,
             serverLogger: self.serverLogger,
-            bindTargetsOverride: [.unixDomainSocket(path: FilePath(socketPath))]
+            bindTargets: [.unixDomainSocket(path: FilePath(socketPath))]
         )
 
         try await confirmation { responseReceived in
@@ -150,7 +150,7 @@ struct NIOHTTPServerTests {
                     // The connection is carried by a socket with no host or port, so the addresses report a path
                     // instead: the local one is the socket we bound, the peer's is unnamed.
                     let localAddress = try #require(requestContext.connectionContext.localAddress)
-                    #expect(localAddress.unixDomainSocketPath == socketPath)
+                    #expect(localAddress.unixDomainSocketPath == FilePath(socketPath))
                     #expect(localAddress.host == nil)
                     #expect(localAddress.port == nil)
 
@@ -161,7 +161,7 @@ struct NIOHTTPServerTests {
                     )
                 }
             ) { serverAddress, inbound, outbound in
-                #expect(serverAddress.unixDomainSocketPath == socketPath)
+                #expect(serverAddress.unixDomainSocketPath == FilePath(socketPath))
 
                 try await outbound.write(.testHead(method: .post, for: httpVersion))
                 try await outbound.write(.testBody)
@@ -695,7 +695,7 @@ struct NIOHTTPServerTests {
             for: httpVersion,
             clientLogger: self.clientLogger,
             serverLogger: self.serverLogger,
-            concurrentListeners: 2
+            bindTargets: TestHelpers.makeLoopbackBindTargets(count: 2)
         )
 
         try await TestHelpers.withServer(
@@ -746,7 +746,7 @@ struct NIOHTTPServerTests {
             for: httpVersion,
             clientLogger: self.clientLogger,
             serverLogger: self.serverLogger,
-            concurrentListeners: 2
+            bindTargets: TestHelpers.makeLoopbackBindTargets(count: 2)
         )
 
         try await TestHelpers.withServer(

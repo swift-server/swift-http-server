@@ -13,6 +13,7 @@
 //===----------------------------------------------------------------------===//
 
 import NIOCore
+import SystemPackage
 import Testing
 
 @testable import NIOHTTPServer
@@ -72,7 +73,7 @@ struct SocketAddressTests {
         let nioAddress = try NIOCore.SocketAddress(unixDomainSocketPath: path)
         let address = try NIOHTTPServer.SocketAddress(nioAddress)
 
-        #expect(address.unixDomainSocketPath == path)
+        #expect(address.unixDomainSocketPath == FilePath(path))
 
         // A UDS address exposes neither host nor port.
         #expect(address.host == nil)

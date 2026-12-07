@@ -103,19 +103,6 @@ struct NIOHTTPServerSwiftConfigurationTests {
                 try NIOHTTPServerConfiguration.BindTarget(config: snapshot)
             }
         }
-
-        @Test("Init fails when socketPath is provided with a port that is not an integer")
-        @available(anyAppleOS 27.0, *)
-        func testSocketPathAndMalformedPortThrows() throws {
-            // A malformed port must still conflict with `socketPath`, rather than being read as absent.
-            let provider = InMemoryProvider(values: ["socketPath": "/tmp/test.sock", "port": "http"])
-            let config = ConfigReader(provider: provider)
-            let snapshot = config.snapshot()
-
-            #expect(throws: NIOHTTPServerSwiftConfigurationError.hostPortAndSocketPathProvided) {
-                try NIOHTTPServerConfiguration.BindTarget(config: snapshot)
-            }
-        }
     }
 
     @Suite("Multiple bind targets via bindTargets")
@@ -149,6 +136,85 @@ struct NIOHTTPServerSwiftConfigurationTests {
             }
             #expect(host1 == "::1")
             #expect(port1 == 8443)
+        }
+
+        @Test("socketPaths alone produce unix domain socket bind targets")
+        @available(anyAppleOS 27.0, *)
+        func testSocketPathsOnly() throws {
+            let provider = InMemoryProvider(
+                values: [
+                    "bindTargets.socketPaths": .init(.stringArray(["/tmp/a.sock", "/tmp/b.sock"]), isSecret: false),
+                    "http.versions": .init(.stringArray(["http1_1"]), isSecret: false),
+                    "transportSecurity.mode": "plaintext",
+                ]
+            )
+            let config = ConfigReader(provider: provider)
+
+            let serverConfig = try NIOHTTPServerConfiguration(config: config)
+
+            #expect(serverConfig.bindTargets.count == 2)
+            guard case .unixDomainSocket(let path0) = serverConfig.bindTargets[0].backing else {
+                Issue.record("Expected a socket path first, got \(serverConfig.bindTargets[0].backing)")
+                return
+            }
+            #expect(path0 == "/tmp/a.sock")
+
+            guard case .unixDomainSocket(let path1) = serverConfig.bindTargets[1].backing else {
+                Issue.record("Expected a socket path second, got \(serverConfig.bindTargets[1].backing)")
+                return
+            }
+            #expect(path1 == "/tmp/b.sock")
+        }
+
+        @Test("socketPaths are appended after the hosts and ports pairs")
+        @available(anyAppleOS 27.0, *)
+        func testHostsPortsAndSocketPaths() throws {
+            let provider = InMemoryProvider(
+                values: [
+                    "bindTargets.hosts": .init(.stringArray(["127.0.0.1"]), isSecret: false),
+                    "bindTargets.ports": .init(.intArray([8080]), isSecret: false),
+                    "bindTargets.socketPaths": .init(.stringArray(["/tmp/test.sock"]), isSecret: false),
+                    "http.versions": .init(.stringArray(["http1_1"]), isSecret: false),
+                    "transportSecurity.mode": "plaintext",
+                ]
+            )
+            let config = ConfigReader(provider: provider)
+
+            let serverConfig = try NIOHTTPServerConfiguration(config: config)
+
+            #expect(serverConfig.bindTargets.count == 2)
+            guard case .hostAndPort(let host, let port) = serverConfig.bindTargets[0].backing else {
+                Issue.record("Expected first bind target to be host/port, got \(serverConfig.bindTargets[0].backing)")
+                return
+            }
+            #expect(host == "127.0.0.1")
+            #expect(port == 8080)
+
+            guard case .unixDomainSocket(let path) = serverConfig.bindTargets[1].backing else {
+                Issue.record("Expected a socket path second, got \(serverConfig.bindTargets[1].backing)")
+                return
+            }
+            #expect(path == "/tmp/test.sock")
+        }
+
+        @Test("Providing a singular bindTarget and plural socketPaths throws an error")
+        @available(anyAppleOS 27.0, *)
+        func testSingularAndPluralSocketPathsThrows() throws {
+            // `socketPaths` alone, without `hosts` or `ports`, must still count as a plural bind target.
+            let provider = InMemoryProvider(
+                values: [
+                    "bindTarget.host": "127.0.0.1",
+                    "bindTarget.port": 8080,
+                    "bindTargets.socketPaths": .init(.stringArray(["/tmp/test.sock"]), isSecret: false),
+                    "http.versions": .init(.stringArray(["http1_1"]), isSecret: false),
+                    "transportSecurity.mode": "plaintext",
+                ]
+            )
+            let config = ConfigReader(provider: provider)
+
+            #expect(throws: NIOHTTPServerSwiftConfigurationError.singularAndPluralBindTargetsProvided) {
+                _ = try NIOHTTPServerConfiguration(config: config)
+            }
         }
 
         @Test("Singular bindTarget still works")

@@ -33,9 +33,10 @@ extension NIOHTTPServerConfiguration {
     /// - **`"bindTarget"`**: A single host and port, or a single unix domain socket path, to bind to (see
     ///   ``BindTarget/init(config:)``). Use this when binding to exactly one address.
     ///
-    /// - **`"bindTargets"`**: Multiple addresses to bind to, provided as parallel string and int arrays under
-    ///   `bindTargets.hosts` and `bindTargets.ports`. Unix domain sockets are not supported here; use `"bindTarget"`
-    ///   for a socket path. Exactly one of `"bindTarget"` or `"bindTargets"` must be provided.
+    /// - **`"bindTargets"`**: Multiple addresses to bind to: parallel string and int arrays under
+    ///   `bindTargets.hosts` and `bindTargets.ports`, and/or a string array of unix domain socket paths under
+    ///   `bindTargets.socketPaths`. The socket paths are appended after the host and port pairs. Exactly one of
+    ///   `"bindTarget"` or `"bindTargets"` must be provided.
     ///
     /// - **`"http"`**: Supported HTTP versions and per-version settings:
     ///   - `"versions"` (required string array): the HTTP versions to support (permitted values: `"http1_1"`,
@@ -107,7 +108,8 @@ extension NIOHTTPServerConfiguration {
         let bindTargetsScope = snapshot.scoped(to: "bindTargets")
         let hosts = bindTargetsScope.stringArray(forKey: "hosts")
         let ports = bindTargetsScope.intArray(forKey: "ports")
-        let hasPlural = hosts != nil || ports != nil
+        let socketPaths = bindTargetsScope.stringArray(forKey: "socketPaths")
+        let hasPlural = hosts != nil || ports != nil || socketPaths != nil
 
         let bindTargetScope = snapshot.scoped(to: "bindTarget")
         let singularHost = bindTargetScope.string(forKey: "host")
@@ -125,7 +127,9 @@ extension NIOHTTPServerConfiguration {
             guard hosts.count == ports.count else {
                 throw NIOHTTPServerSwiftConfigurationError.bindTargetsHostsAndPortsLengthMismatch
             }
-            return zip(hosts, ports).map { .hostAndPort(host: $0, port: $1) }
+            let hostAndPortTargets = zip(hosts, ports).map { BindTarget.hostAndPort(host: $0, port: $1) }
+            let socketPathTargets = (socketPaths ?? []).map { BindTarget.unixDomainSocket(path: FilePath($0)) }
+            return hostAndPortTargets + socketPathTargets
         }
 
         return [try BindTarget(config: bindTargetScope)]
@@ -143,23 +147,16 @@ extension NIOHTTPServerConfiguration.BindTarget {
     ///
     /// - Parameter config: The configuration reader.
     /// - Throws: `NIOHTTPServerSwiftConfigurationError/hostPortAndSocketPathProvided` if `socketPath` is provided
-    ///   together with `host` or `port`, even when that `host` or `port` is not a valid value.
+    ///   together with `host` or `port`.
     public init(config: ConfigSnapshotReader) throws {
         let socketPath = config.string(forKey: "socketPath")
 
         let backing: Backing
         if let socketPath {
-            // `int(forKey:)` reads a port that is not a valid integer (e.g. `"http"`) as absent, so also read it as a
-            // string: a malformed host or port still conflicts with `socketPath` instead of being silently ignored.
-            let hasHostOrPort =
-                config.string(forKey: "host") != nil
-                || config.int(forKey: "port") != nil
-                || config.string(forKey: "port") != nil
-            guard !hasHostOrPort else {
+            guard config.string(forKey: "host") == nil, config.int(forKey: "port") == nil else {
                 throw NIOHTTPServerSwiftConfigurationError.hostPortAndSocketPathProvided
             }
-            let filePath = FilePath(socketPath)
-            backing = .unixDomainSocket(path: filePath)
+            backing = .unixDomainSocket(path: FilePath(socketPath))
         } else {
             backing = .hostAndPort(
                 host: try config.requiredString(forKey: "host"),
