@@ -70,18 +70,7 @@ extension ClientBootstrap {
         tlsConfig: TLSConfiguration,
         additionalConnectionChannelInitializer: (@Sendable (any Channel) throws -> Void)? = nil
     ) async throws -> TestClientConnection {
-        let target: NIOCore.SocketAddress
-
-        switch serverAddress.base {
-        case .ipv4(let address):
-            target = try NIOCore.SocketAddress(ipAddress: address.host, port: address.port)
-        case .ipv6(let address):
-            target = try NIOCore.SocketAddress(ipAddress: address.host, port: address.port)
-        case .unixDomainSocket(let path):
-            target = try NIOCore.SocketAddress(unixDomainSocketPath: path)
-        }
-
-        let (connectionChannel, alpnResultFuture) = try await self.connect(to: target) { channel in
+        let (connectionChannel, alpnResultFuture) = try await self.connect(to: try .init(serverAddress)) { channel in
             channel.configureTestClientSSLPipeline(tlsConfig: tlsConfig).flatMap {
                 channel.configureTestSecureUpgradeClientPipeline(
                     additionalConnectionChannelInitializer: additionalConnectionChannelInitializer

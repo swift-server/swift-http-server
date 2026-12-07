@@ -571,6 +571,22 @@ extension TestHelpers {
 }
 
 @available(anyAppleOS 27.0, *)
+extension NIOCore.SocketAddress {
+    /// Converts a server-reported ``NIOHTTPServer/SocketAddress`` into the `NIOCore.SocketAddress` a test client
+    /// connects to. Hosts are already resolved IP literals, so no DNS lookup happens here.
+    init(_ address: NIOHTTPServer.SocketAddress) throws {
+        switch address.base {
+        case .ipv4(let ipv4):
+            self = try .init(ipAddress: ipv4.host, port: ipv4.port)
+        case .ipv6(let ipv6):
+            self = try .init(ipAddress: ipv6.host, port: ipv6.port)
+        case .unixDomainSocket(let path):
+            self = try .init(unixDomainSocketPath: path)
+        }
+    }
+}
+
+@available(anyAppleOS 27.0, *)
 extension HTTPFields {
     /// Returns the body encoding header fields required for the given HTTP version.
     static func makeBodyEncodingHeaders(for httpVersion: NIOHTTPServer.HTTPVersion) -> HTTPFields {
