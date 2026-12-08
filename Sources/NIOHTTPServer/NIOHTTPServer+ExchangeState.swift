@@ -46,6 +46,10 @@ extension NIOHTTPServer {
             self.storage.withLock { $0.finishedWriting }
         }
 
+        fileprivate var hasIterator: Bool {
+            self.storage.withLock { $0.iterator.exists }
+        }
+
         /// Takes the iterator the reader, and resets the state so the next request on the connection can reuse it.
         ///
         /// - Returns: The iterator, or `nil` if the reader started reading but didn't see the request `.end` part, or
@@ -124,8 +128,6 @@ extension NIOHTTPServer {
     struct HTTP1ConnectionReuseCoordinator: ~Copyable {
         /// The state shared by every request-response exchange on the connection.
         let state = ExchangeState()
-
-        private var requestIterator: Disconnected<Reader.Iterator?>
         private let responseWriter: NIOAsyncChannelOutboundWriter<HTTPResponsePart>
 
         /// Initializes the coordinator.
@@ -137,8 +139,12 @@ extension NIOHTTPServer {
             requestIterator: consuming sending Reader.Iterator,
             responseWriter: NIOAsyncChannelOutboundWriter<HTTPResponsePart>
         ) {
-            self.requestIterator = Disconnected(value: requestIterator)
+            self.state.parkIterator(requestIterator)
             self.responseWriter = responseWriter
+        }
+
+        var canBeReused: Bool {
+            self.state.hasIterator
         }
 
         /// Reads the head of the next request on the connection.
@@ -147,12 +153,12 @@ extension NIOHTTPServer {
         /// - Returns: The request head, or `nil` if there are no more requests on the connection.
         /// - Throws: The error thrown by the iterator, after which the connection cannot be used again.
         mutating func nextRequestHead(logger: Logger) async throws -> HTTPRequest? {
-            guard var iterator = self.requestIterator.swap(newValue: nil) else {
+            guard var iterator = self.state.takeIterator() else {
                 preconditionFailure("An exchange is in progress")
             }
 
             let requestHead = try await iterator.nextRequestHead(logger: logger)
-            _ = self.requestIterator.swap(newValue: iterator)
+            self.state.parkIterator(iterator)
             return requestHead
         }
 
@@ -160,30 +166,13 @@ extension NIOHTTPServer {
         ///
         /// - Precondition: No exchange is in progress.
         mutating func makeReader() -> sending Reader {
-            guard let iterator = self.requestIterator.swap(newValue: nil) else {
-                preconditionFailure("An exchange is in progress")
-            }
-
             assert(!self.state.finishedReading && !self.state.finishedWriting, "Exchange state wasn't reset")
-
-            // Park the iterator rather than handing it to the reader, so that `recoverIterator()` still gets it back if
-            // the handler never reads.
-            self.state.parkIterator(iterator)
             return Reader(takingParkedIteratorFrom: .reusable(state: self.state))
         }
 
         /// Makes the response sender for the next exchange on the connection.
         func makeResponseSender() -> sending ResponseSender {
             ResponseSender(writer: self.responseWriter, exchangeState: .init(state: self.state))
-        }
-
-        /// Recovers the iterator from the exchange state so that the connection can be re-used for the next request.
-        ///
-        /// - Returns: Whether the connection can be re-used.
-        mutating func recoverIterator() -> Bool {
-            guard let iterator = self.state.takeIterator() else { return false }
-            _ = self.requestIterator.swap(newValue: iterator)
-            return true
         }
     }
 }

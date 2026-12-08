@@ -24,6 +24,10 @@ struct Disconnected<Value: ~Copyable>: ~Copyable, Sendable {
         unsafe self.value = .some(value)
     }
 
+    var exists: Bool {
+        unsafe self.value != nil
+    }
+
     @usableFromInline
     consuming func take() -> sending Value {
         nonisolated(unsafe) let value = unsafe self.value.take()!

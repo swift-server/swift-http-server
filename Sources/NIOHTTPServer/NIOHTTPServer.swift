@@ -457,7 +457,7 @@ public struct NIOHTTPServer: HTTPServer {
 
         // Try to take the iterator back. Note that `recoverIterator` will return `false` if the handler didn't read the
         // request through to the request end part.
-        return reuseCoordinator.recoverIterator()
+        return reuseCoordinator.canBeReused
     }
 
     /// Fail the listening address promise if the server is shutting down before it began listening.
