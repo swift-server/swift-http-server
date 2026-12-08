@@ -72,7 +72,7 @@ extension NIOHTTPServer {
             self.state = .reading(.init(iterator: iterator, exchangeState: exchangeState))
             self.buffer = UniqueArray<UInt8>()
         }
-
+      
         /// Initializes a new request body reader that takes the iterator parked in the exchange state on its first
         /// read.
         init(takingParkedIteratorFrom exchangeState: consuming NIOHTTPServer.ExchangeState.RequestHandle) {
@@ -80,7 +80,7 @@ extension NIOHTTPServer {
             self.buffer = UniqueArray<UInt8>()
         }
 
-        #if HTTP3 && UnstableHTTPDatagrams
+        #if UnstableHTTPDatagrams
         /// The unreliable datagram reader, present when the underlying transport is capable of reading/writing
         /// unreliable datagrams.
         private var datagramStreamFuture: EventLoopFuture<HTTP3UnreliableDatagramStream>?
@@ -201,7 +201,7 @@ extension NIOHTTPServer.Reader.State {
 @available(*, unavailable)
 extension NIOHTTPServer.Reader: Sendable {}
 
-#if HTTP3 && UnstableHTTPDatagrams
+#if UnstableHTTPDatagrams
 @available(anyAppleOS 27.0, *)
 extension NIOHTTPServer.Reader {
     /// Returns the unreliable datagram reader for this stream, if both the server and the client have advertised
@@ -227,4 +227,4 @@ extension NIOHTTPServer.Reader {
         }
     }
 }
-#endif  // HTTP3 && UnstableHTTPDatagrams
+#endif  // UnstableHTTPDatagrams

@@ -12,14 +12,14 @@ on:
 jobs:
   tests:
     name: Tests
-    uses: swiftlang/github-workflows/.github/workflows/package_test.yml@f977e5189c1fcc23abb681efa9f066e8b28ba14f  # main, for https://github.com/swiftlang/github-workflows/pull/362
+    uses: swiftlang/github-workflows/.github/workflows/package_test.yml@207b1a19ac701f5930e1867e2194a4e531f5cac9  # main, for https://github.com/swiftlang/github-workflows/pull/362
     with:
       linux_command: |
         Debug-Test: swift test
         Release-Build: swift build -c release
       linux_version_overrides: |
         default: --explicit-target-dependency-import-check error -Xswiftc -require-explicit-sendable
-      linux_env_vars: '{"SWIFT_CERTIFICATES_ALLOW_SWIFT_CRYPTO_BETA":"1", "ENABLE_ALL_TRAITS":"1"}'
+      linux_env_vars: '{"ENABLE_ALL_TRAITS":"1"}'
       enable_macos: false
       enable_macos_swiftly: false
       enable_windows: false

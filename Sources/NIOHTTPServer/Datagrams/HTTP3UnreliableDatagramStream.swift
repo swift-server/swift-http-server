@@ -12,7 +12,7 @@
 //
 //===----------------------------------------------------------------------===//
 
-#if HTTP3 && UnstableHTTPDatagrams
+#if UnstableHTTPDatagrams
 
 import NIOCore
 import NIOHTTP3
@@ -63,4 +63,4 @@ struct HTTP3UnreliableDatagramStream: Sendable {
         try await self.connectionChannel.writeAndFlush(HTTP3Datagram(streamID: self.streamID, payload: payload))
     }
 }
-#endif  // HTTP3 && UnstableHTTPDatagrams
+#endif  // UnstableHTTPDatagrams

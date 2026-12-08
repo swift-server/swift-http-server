@@ -159,4 +159,4 @@ final class HTTP3ConnectionManager: ChannelInboundHandler {
     }
 }
 
-#endif  // HTTP3 && UnstableHTTPDatagrams
+#endif  // HTTP3
