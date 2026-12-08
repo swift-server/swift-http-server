@@ -39,12 +39,17 @@ extension NIOHTTPServer {
                 /// Records that we saw the request `.end`, and releases the iterator.
                 private var exchangeState: NIOHTTPServer.ExchangeState.RequestHandle
 
-                init(iterator: consuming sending Iterator? = nil, exchangeState: consuming NIOHTTPServer.ExchangeState.RequestHandle) {
+                init(
+                    iterator: consuming sending Iterator? = nil,
+                    exchangeState: consuming NIOHTTPServer.ExchangeState.RequestHandle
+                ) {
                     self.iterator = iterator
                     self.exchangeState = exchangeState
                 }
 
-                mutating func next(isolation actor: isolated (any Actor)?) async throws(Iterator.Failure) -> Iterator.Element? {
+                mutating func next(
+                    isolation actor: isolated (any Actor)?
+                ) async throws(Iterator.Failure) -> Iterator.Element? {
                     if self.iterator == nil {
                         guard let iterator = self.exchangeState.takeParkedIterator() else {
                             throw RequestBodyReadError.streamEnded
@@ -93,7 +98,7 @@ extension NIOHTTPServer {
             self.state = .reading(.init(iterator: iterator, exchangeState: exchangeState))
             self.buffer = UniqueArray<UInt8>()
         }
-      
+
         /// Initializes a new request body reader that takes the iterator parked in the exchange state on its first
         /// read.
         init(takingParkedIteratorFrom exchangeState: consuming NIOHTTPServer.ExchangeState.RequestHandle) {
