@@ -24,10 +24,6 @@ extension NIOHTTPServer {
 
         /// The reader's state.
         enum State: ~Copyable {
-            /// We haven't read yet, and the iterator is still parked in the exchange state. A handler that never reads
-            /// leaves it there, so the HTTP/1.1 request loop can recover it and reuse the connection.
-            case notStarted(NIOHTTPServer.ExchangeState.RequestHandle)
-
             /// We are reading request body part(s) and waiting for the request `.end`.
             case reading(Reading)
 
@@ -38,10 +34,35 @@ extension NIOHTTPServer {
             case failed(any Error)
 
             struct Reading: ~Copyable {
-                var iterator: Iterator
+                private var iterator: Iterator?
 
                 /// Records that we saw the request `.end`, and releases the iterator.
-                var exchangeState: NIOHTTPServer.ExchangeState.RequestHandle
+                private var exchangeState: NIOHTTPServer.ExchangeState.RequestHandle
+
+                init(iterator: consuming sending Iterator? = nil, exchangeState: consuming NIOHTTPServer.ExchangeState.RequestHandle) {
+                    self.iterator = iterator
+                    self.exchangeState = exchangeState
+                }
+
+                mutating func next(isolation actor: isolated (any Actor)?) async throws(Iterator.Failure) -> Iterator.Element? {
+                    if self.iterator == nil {
+                        guard let iterator = self.exchangeState.takeParkedIterator() else {
+                            throw RequestBodyReadError.streamEnded
+                        }
+                        self.iterator = iterator
+                    }
+
+                    return try await self.iterator?.next(isolation: actor)
+                }
+
+                consuming func finish() {
+                    // Record that we've finished reading. For an HTTP/1.1 exchange, this moves the iterator back into the
+                    // exchange state so the request loop can recover it for the next request on the same connection. For
+                    // other exchanges, it drops the iterator.
+                    guard let iterator = self.iterator else { return }
+                    nonisolated(unsafe) let nonIsolatedIterator = iterator
+                    unsafe exchangeState.recordEnd(releasing: nonIsolatedIterator)
+                }
             }
         }
 
@@ -76,7 +97,7 @@ extension NIOHTTPServer {
         /// Initializes a new request body reader that takes the iterator parked in the exchange state on its first
         /// read.
         init(takingParkedIteratorFrom exchangeState: consuming NIOHTTPServer.ExchangeState.RequestHandle) {
-            self.state = .notStarted(exchangeState)
+            self.state = .reading(.init(exchangeState: exchangeState))
             self.buffer = UniqueArray<UInt8>()
         }
 
@@ -143,19 +164,10 @@ extension NIOHTTPServer.Reader.State {
     ///    Once in the failed state, every subsequent call rethrows the same error.
     mutating func nextRequestPart(isolation actor: isolated (any Actor)?) async throws -> HTTPRequestPart {
         switch consume self {
-        case .notStarted(let exchangeState):
-            guard let iterator = exchangeState.takeParkedIterator() else {
-                self = .failed(RequestBodyReadError.streamEnded)
-                throw RequestBodyReadError.streamEnded
-            }
-
-            self = .reading(.init(iterator: iterator, exchangeState: exchangeState))
-            return try await self.nextRequestPart(isolation: actor)
-
         case .reading(var reading):
             let requestPart: HTTPRequestPart?
             do {
-                requestPart = try await reading.iterator.next(isolation: actor)
+                requestPart = try await reading.next(isolation: actor)
             } catch {
                 self = .failed(error)
                 throw error
@@ -178,12 +190,7 @@ extension NIOHTTPServer.Reader.State {
 
             case .end:
                 self = .finished
-
-                // Record that we've finished reading. For an HTTP/1.1 exchange, this moves the iterator back into the
-                // exchange state so the request loop can recover it for the next request on the same connection. For
-                // other exchanges, it drops the iterator.
-                nonisolated(unsafe) let iterator = reading.iterator
-                unsafe reading.exchangeState.recordEnd(releasing: iterator)
+                reading.finish()
             }
             return requestPart
 
