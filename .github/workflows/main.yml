@@ -12,7 +12,7 @@ on:
 jobs:
   tests:
     name: Tests
-    uses: swiftlang/github-workflows/.github/workflows/package_test.yml@207b1a19ac701f5930e1867e2194a4e531f5cac9  # main, for https://github.com/swiftlang/github-workflows/pull/362
+    uses: swiftlang/github-workflows/.github/workflows/package_test.yml@22e1c5a4ac095eda6fbdec32d0775abee2b2ab04  # main, for https://github.com/swiftlang/github-workflows/pull/362
     with:
       linux_command: |
         Debug-Test: swift test
