@@ -24,10 +24,6 @@ struct Disconnected<Value: ~Copyable>: ~Copyable, Sendable {
         unsafe self.value = .some(value)
     }
 
-    var exists: Bool {
-        unsafe self.value != nil
-    }
-
     @usableFromInline
     consuming func take() -> sending Value {
         nonisolated(unsafe) let value = unsafe self.value.take()!
@@ -39,5 +35,14 @@ struct Disconnected<Value: ~Copyable>: ~Copyable, Sendable {
         nonisolated(unsafe) let value = unsafe self.value.take()!
         unsafe self.value = consume newValue
         return unsafe value
+    }
+}
+
+extension Disconnected {
+    func holdsValue<Wrapped>() -> Bool where Value == Wrapped? {
+        switch unsafe self.value {
+        case .some(.some): true
+        case .some(.none), .none: false
+        }
     }
 }

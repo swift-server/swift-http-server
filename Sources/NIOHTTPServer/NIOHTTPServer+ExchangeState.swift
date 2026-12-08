@@ -47,7 +47,7 @@ extension NIOHTTPServer {
         }
 
         fileprivate var hasIterator: Bool {
-            self.storage.withLock { $0.iterator.exists }
+            self.storage.withLock { $0.iterator.holdsValue() }
         }
 
         /// Takes the iterator the reader, and resets the state so the next request on the connection can reuse it.
