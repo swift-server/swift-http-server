@@ -336,7 +336,8 @@ extension NIOHTTPServer {
             let isHandshakeLimitEnabled = self.configuration.tcpConnectionLimits.maxConcurrentTLSHandshakes != nil
 
             do {
-                try channel.pipeline.syncOperations.addHandlers([sslHandler, alpnHandler])
+                try channel.pipeline.syncOperations.addHandler(sslHandler)
+                try channel.pipeline.syncOperations.addHandler(alpnHandler)
             } catch {
                 if isHandshakeLimitEnabled {
                     // A handshake slot was taken when this connection was accepted. Since we failed to set up this
