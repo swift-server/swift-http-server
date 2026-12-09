@@ -433,7 +433,7 @@ struct TestHelpers {
 
 @available(anyAppleOS 27.0, *)
 extension TestHelpers {
-    /// Returns `count` bind targets on an ephemeral loopback port each; one listener is started per target.
+    /// Returns `count` bind targets on an ephemeral loopback port each.
     static func makeLoopbackBindTargets(count: Int) -> [NIOHTTPServerConfiguration.BindTarget] {
         (0..<count).map { _ in .hostAndPort(host: "127.0.0.1", port: 0) }
     }

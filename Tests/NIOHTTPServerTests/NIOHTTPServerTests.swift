@@ -128,8 +128,6 @@ struct NIOHTTPServerTests {
         arguments: [NIOHTTPServer.HTTPVersion.plaintextHTTP1_1, .http1_1, .http2]
     )
     func testRequestResponseOverUnixDomainSocket(httpVersion: NIOHTTPServer.HTTPVersion) async throws {
-        // Keep the path short so it stays under the platform's `sun_path` limit (104 on Darwin, 108 on Linux),
-        // even on CI where the system temporary directory can be deep.
         let socketPath = "/tmp/nio-http-server-uds-\(UUID().uuidString).sock"
         defer { try? FileManager.default.removeItem(atPath: socketPath) }
 

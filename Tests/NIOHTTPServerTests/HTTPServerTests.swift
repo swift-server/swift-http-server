@@ -67,11 +67,7 @@ struct HTTPServerTests {
     @Test("Unix domain socket file is removed on shutdown")
     @available(anyAppleOS 27.0, *)
     func testUnixDomainSocketFileRemovedOnShutdown() async throws {
-        // Keep the path short so it stays under the platform's `sun_path` limit (104 on Darwin, 108 on Linux),
-        // even on CI where the system temporary directory can be deep.
         let socketPath = "/tmp/nio-http-server-uds-\(UUID().uuidString).sock"
-        // Guard against a leftover file from a previously crashed run, and clean up if this test fails early.
-        try? FileManager.default.removeItem(atPath: socketPath)
         defer { try? FileManager.default.removeItem(atPath: socketPath) }
         let filePath = FilePath(socketPath)
 
@@ -93,9 +89,6 @@ struct HTTPServerTests {
             #expect(FileManager.default.fileExists(atPath: socketPath))
         }
 
-        // `withServer` only returns once `serve` has fully unwound, so every listening socket has been closed.
-        // Closing a bound unix domain socket is what removes the socket file: NIO's `ServerSocket` unlinks the path
-        // on close, so the server does not have to unlink it itself.
         #expect(!FileManager.default.fileExists(atPath: socketPath))
     }
 
@@ -105,8 +98,7 @@ struct HTTPServerTests {
         let socketPath = "/tmp/nio-http-server-uds-\(UUID().uuidString).sock"
         defer { try? FileManager.default.removeItem(atPath: socketPath) }
 
-        // Occupy the path with a live unix domain socket listener. A socket, unlike a regular file, is what a cleanup
-        // of existing socket files would remove, so this also guards against the bind ever taking the path over.
+        // Occupy the path with a live unix domain socket listener.
         let occupyingChannel = try await ServerBootstrap(group: .singletonMultiThreadedEventLoopGroup)
             .bind(unixDomainSocketPath: socketPath)
             .get()
@@ -126,8 +118,7 @@ struct HTTPServerTests {
         }
         #expect(error?.errnoCode == EADDRINUSE)
 
-        // The occupying socket must be left untouched: the bind never succeeded, so there is no socket of ours to
-        // close, and nothing removes a path this server did not bind.
+        // The occupying socket must be left untouched: the bind never succeeded.
         #expect(FileManager.default.fileExists(atPath: socketPath))
 
         try await occupyingChannel.close()
