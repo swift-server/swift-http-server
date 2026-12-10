@@ -195,10 +195,10 @@ key were omitted.
     "http": {
         "versions": ["http1_1", "http2"],
         "http2": {
-            "maxFrameSize": 16384,          // default: 2^14 (16384)
-            "targetWindowSize": 65535,      // default: 2^16 - 1 (65535)
-            "maxConcurrentStreams": 100,    // default: 100
-            "enableConnectProtocol": false  // default: false
+            "maxFrameSize": 16384,              // default: 2^14 (16384)
+            "targetWindowSize": 65535,          // default: 2^16 - 1 (65535)
+            "maxConcurrentStreams": 100,        // default: 100
+            "enableConnectProtocol": false      // default: false
         }
     },
     "transportSecurity": {
@@ -211,8 +211,8 @@ key were omitted.
         "certificateVerificationMode": "noHostnameVerification"
     },
     "backpressureStrategy": {
-        "lowWatermark": 2,                  // default: 2
-        "highWatermark": 10                 // default: 10
+        "lowWatermark": 2,                      // default: 2
+        "highWatermark": 10                     // default: 10
     },
     "connectionLimits": {
         "tcp": {
@@ -222,15 +222,17 @@ key were omitted.
         }
     },
     "connectionTimeouts": {
-        "idle": 60,                         // default: nil (no timeout)
-        "readHeader": 30,                   // default: nil (no timeout)
-        "readBody": 60                      // default: nil (no timeout)
+        "idle": 60,                             // default: nil (no timeout)
+        "readHeader": 30,                       // default: nil (no timeout)
+        "readBody": 60                          // default: nil (no timeout)
     },
     "gracefulShutdown": {
-        "maximumDuration": 30               // default: nil (no time limit)
+        "maximumDuration": 30                   // default: nil (no time limit)
     }
 }
 ```
+
+### Bind Target(s)
 
 To bind to multiple addresses, replace `bindTarget` with `bindTargets`, providing parallel `hosts` and `ports` arrays
 of the same length:
@@ -241,7 +243,7 @@ of the same length:
         "hosts": ["0.0.0.0", "::"],
         "ports": [443, 443]
     },
-    // ...rest of the configuration
+    // ...
 }
 ```
 
@@ -252,7 +254,7 @@ To bind to a unix domain socket, give `bindTarget` a `socketPath` instead of a `
     "bindTarget": {
         "socketPath": "/run/server.sock"
     },
-    // ...rest of the configuration
+    // ...
 }
 ```
 
@@ -266,7 +268,7 @@ used on its own; the socket paths are bound after the host and port pairs:
         "ports": [443],
         "socketPaths": ["/run/server.sock"]
     },
-    // ...rest of the configuration
+    // ...
 }
 ```
 
