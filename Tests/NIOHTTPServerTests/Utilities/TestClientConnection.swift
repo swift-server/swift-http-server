@@ -244,6 +244,12 @@ extension TestClientConnection {
 
         #if HTTP3
         case (.http3, .some(let trustRootsPEMPath)):
+            // HTTP/3 runs over QUIC/UDP and does not support Unix domain sockets, so it always
+            // connects to a host and port.
+            guard serverAddress.unixDomainSocketPath == nil else {
+                throw TestError.invalidClientConfiguration
+            }
+
             let client = try await DatagramBootstrap(group: .singletonMultiThreadedEventLoopGroup).makeTestHTTP3Client(
                 logger: configuration.logger,
                 trustRootsPath: trustRootsPEMPath,
@@ -256,7 +262,7 @@ extension TestClientConnection {
             do {
                 let (connectionChannel, h3Connection) = try await client.connect(
                     serverName: "127.0.0.1",
-                    remoteAddress: .init(ipAddress: serverAddress.host, port: serverAddress.port)
+                    remoteAddress: .init(serverAddress)
                 )
 
                 connection = TestClientConnection(

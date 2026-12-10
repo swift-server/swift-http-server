@@ -153,8 +153,8 @@ struct ConnectionEventsTests {
                 await context.withConnectionEventHandler {
                     await Task.yield()
                 } onEvent: { event in
-                    guard case .remoteAddressChanged(let address) = event else { return }
-                    ports.withLockedValue { $0.append(address.port) }
+                    guard case .remoteAddressChanged(let address) = event, let port = address.port else { return }
+                    ports.withLockedValue { $0.append(port) }
                 }
                 sequences.withLockedValue { $0.append(ports.withLockedValue { $0 }) }
             }

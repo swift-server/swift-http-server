@@ -62,9 +62,7 @@ extension ClientBootstrap {
     ) async throws -> TestClientConnection {
         .init(
             connectionProtocol: .http1(
-                connectionChannel: try await self.connect(
-                    to: try .init(ipAddress: serverAddress.host, port: serverAddress.port)
-                ) { channel in
+                connectionChannel: try await self.connect(to: try .init(serverAddress)) { channel in
                     channel.configureTestHTTP1ClientPipeline(
                         additionalConnectionChannelInitializer: additionalConnectionChannelInitializer
                     )
