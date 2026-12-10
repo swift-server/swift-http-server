@@ -28,18 +28,18 @@ extension Channel {
         additionalConnectionChannelInitializer: (@Sendable (any Channel) throws -> Void)? = nil
     ) -> EventLoopFuture<NIOAsyncChannel<HTTPResponsePart, HTTPRequestPart>> {
         self.eventLoop.makeCompletedFuture {
-            let handlers: [ChannelHandler] = [
-                HTTPRequestEncoder(configuration: .init()),
+            try self.pipeline.syncOperations.addHandler(HTTPRequestEncoder(configuration: .init()))
+            try self.pipeline.syncOperations.addHandler(
                 ByteToMessageHandler(
                     HTTPResponseDecoder(
                         leftOverBytesStrategy: responseLeftOverBytesStrategy,
                         informationalResponseStrategy: informationalResponseStrategy
                     )
-                ),
-                NIOHTTPRequestHeadersValidator(),
-                HTTP1ToHTTPClientCodec(),
-            ]
-            try self.pipeline.syncOperations.addHandlers(handlers)
+                )
+            )
+            try self.pipeline.syncOperations.addHandler(NIOHTTPRequestHeadersValidator())
+            try self.pipeline.syncOperations.addHandler(HTTP1ToHTTPClientCodec())
+
             try additionalConnectionChannelInitializer?(self)
 
             return try NIOAsyncChannel<HTTPResponsePart, HTTPRequestPart>(
