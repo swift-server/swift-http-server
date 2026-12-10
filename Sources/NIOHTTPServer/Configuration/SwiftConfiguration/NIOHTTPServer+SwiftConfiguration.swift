@@ -19,6 +19,7 @@ import NIOCertificateReloading
 import NIOHTTP2
 import SwiftASN1
 public import X509
+import SystemPackage
 
 @available(anyAppleOS 27.0, *)
 extension NIOHTTPServerConfiguration {
@@ -29,12 +30,13 @@ extension NIOHTTPServerConfiguration {
     /// ``NIOHTTPServerConfiguration`` is comprised of four types. Provide configuration for each type under the
     /// specified key:
     ///
-    /// - **`"bindTarget"`**: A single address and port to bind to (see ``BindTarget/init(config:)``). Use this when
-    ///   binding to exactly one address.
+    /// - **`"bindTarget"`**: A single host and port, or a single unix domain socket path, to bind to (see
+    ///   ``BindTarget/init(config:)``). Use this when binding to exactly one address.
     ///
-    /// - **`"bindTargets"`**: Multiple addresses to bind to, provided as parallel string and int arrays under
-    ///   `bindTargets.hosts` and `bindTargets.ports`. Exactly one of `"bindTarget"` or `"bindTargets"` must be
-    ///   provided.
+    /// - **`"bindTargets"`**: Multiple addresses to bind to: parallel string and int arrays under
+    ///   `bindTargets.hosts` and `bindTargets.ports`, and/or a string array of unix domain socket paths under
+    ///   `bindTargets.socketPaths`. The socket paths are appended after the host and port pairs. Exactly one of
+    ///   `"bindTarget"` or `"bindTargets"` must be provided.
     ///
     /// - **`"http"`**: Supported HTTP versions and per-version settings:
     ///   - `"versions"` (required string array): the HTTP versions to support (permitted values: `"http1_1"`,
@@ -85,6 +87,8 @@ extension NIOHTTPServerConfiguration {
     ///       `"bindTarget"` and `"bindTargets"` are provided.
     ///     - Throws `NIOHTTPServerSwiftConfigurationError/bindTargetsHostsAndPortsLengthMismatch` if
     ///       `bindTargets.hosts` and `bindTargets.ports` have different lengths.
+    ///     - Throws `NIOHTTPServerSwiftConfigurationError/hostPortAndSocketPathProvided` if `bindTarget.socketPath`
+    ///       is provided together with `bindTarget.host` or `bindTarget.port`.
     ///     - Throws `NIOHTTPServerConfigurationError` if the connection limits are invalid: if a limit is out of range,
     ///       or if `connectionLimits.tcp.maxConcurrentTLSHandshakes` is set when `transportSecurity.mode` is
     ///       `"plaintext"`.
@@ -120,12 +124,14 @@ extension NIOHTTPServerConfiguration {
         let bindTargetsScope = snapshot.scoped(to: "bindTargets")
         let hosts = bindTargetsScope.stringArray(forKey: "hosts")
         let ports = bindTargetsScope.intArray(forKey: "ports")
-        let hasPlural = hosts != nil || ports != nil
+        let socketPaths = bindTargetsScope.stringArray(forKey: "socketPaths")
+        let hasPlural = hosts != nil || ports != nil || socketPaths != nil
 
         let bindTargetScope = snapshot.scoped(to: "bindTarget")
         let singularHost = bindTargetScope.string(forKey: "host")
         let singularPort = bindTargetScope.int(forKey: "port")
-        let hasSingular = singularHost != nil || singularPort != nil
+        let singularSocketPath = bindTargetScope.string(forKey: "socketPath")
+        let hasSingular = singularHost != nil || singularPort != nil || singularSocketPath != nil
 
         if hasSingular && hasPlural {
             throw NIOHTTPServerSwiftConfigurationError.singularAndPluralBindTargetsProvided
@@ -137,7 +143,9 @@ extension NIOHTTPServerConfiguration {
             guard hosts.count == ports.count else {
                 throw NIOHTTPServerSwiftConfigurationError.bindTargetsHostsAndPortsLengthMismatch
             }
-            return zip(hosts, ports).map { .hostAndPort(host: $0, port: $1) }
+            let hostAndPortTargets = zip(hosts, ports).map { BindTarget.hostAndPort(host: $0, port: $1) }
+            let socketPathTargets = (socketPaths ?? []).map { BindTarget.unixDomainSocket(path: FilePath($0)) }
+            return hostAndPortTargets + socketPathTargets
         }
 
         return [try BindTarget(config: bindTargetScope)]
@@ -149,17 +157,30 @@ extension NIOHTTPServerConfiguration.BindTarget {
     /// Initialize a bind target configuration from a config reader.
     ///
     /// ## Configuration keys:
-    /// - `host` (string, required): The hostname or IP address the server will bind to (e.g., "localhost", "0.0.0.0").
-    /// - `port` (int, required): The port number the server will listen on (e.g., 8080, 443).
+    /// - `host` (string): The hostname or IP address to bind to. Required unless `socketPath` is given.
+    /// - `port` (int): The port to listen on. Required unless `socketPath` is given.
+    /// - `socketPath` (string): A unix domain socket path to bind to. Mutually exclusive with `host`/`port`.
     ///
     /// - Parameter config: The configuration reader.
+    /// - Throws: `NIOHTTPServerSwiftConfigurationError/hostPortAndSocketPathProvided` if `socketPath` is provided
+    ///   together with `host` or `port`.
     public init(config: ConfigSnapshotReader) throws {
-        self.init(
-            backing: .hostAndPort(
+        let socketPath = config.string(forKey: "socketPath")
+
+        let backing: Backing
+        if let socketPath {
+            guard config.string(forKey: "host") == nil, config.int(forKey: "port") == nil else {
+                throw NIOHTTPServerSwiftConfigurationError.hostPortAndSocketPathProvided
+            }
+            backing = .unixDomainSocket(path: FilePath(socketPath))
+        } else {
+            backing = .hostAndPort(
                 host: try config.requiredString(forKey: "host"),
                 port: try config.requiredInt(forKey: "port")
             )
-        )
+        }
+
+        self.init(backing: backing)
     }
 }
 

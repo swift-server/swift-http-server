@@ -51,6 +51,10 @@ extension NIOHTTPServer {
 
         /// The HTTP/3 connection object, for iterating its inbound request streams.
         var connection: HTTP3ServerConnection<HTTP3Stream>
+
+        /// The context built for the connection when its pipeline was set up, which the connection channel's
+        /// ``ConnectionEventsHandler`` keeps current.
+        var context: ConnectionContext
     }
 
     func serveHTTP3<Handler: NIOHTTPServerConnectionHandler>(
@@ -70,18 +74,13 @@ extension NIOHTTPServer {
         }
     }
 
-    /// Builds the per-connection ``Connection`` and ``ConnectionContext`` for a HTTP/3 connection channel and
-    /// dispatches the connection to the connection handler. Errors from the connection handler are logged.
+    /// Builds the per-connection ``Connection`` for a HTTP/3 connection and dispatches it, alongside its
+    /// ``ConnectionContext``, to the connection handler. Errors from the connection handler are logged.
     func dispatchHTTP3Connection<Handler: NIOHTTPServerConnectionHandler>(
         _ http3Connection: HTTP3Connection,
         handler: Handler
     ) async {
-        let context = ConnectionContext(
-            httpVersion: .http3,
-            remoteAddress: try? NIOHTTPServer.SocketAddress(http3Connection.channel.remoteAddress),
-            localAddress: try? NIOHTTPServer.SocketAddress(http3Connection.channel.localAddress),
-            validatedPeerCertificateChain: nil
-        )
+        let context = http3Connection.context
 
         let connection = Connection(
             server: self,
@@ -392,12 +391,27 @@ extension NIOHTTPServer {
             logger: self.logger,
             inboundConnectionInitializer: { connectionChannel, streamCreator in
                 connectionChannel.eventLoop.makeCompletedFuture {
+                    let context = ConnectionContext(
+                        httpVersion: .http3,
+                        remoteAddress: try? NIOHTTPServer.SocketAddress(connectionChannel.remoteAddress),
+                        localAddress: try? NIOHTTPServer.SocketAddress(connectionChannel.localAddress),
+                        validatedPeerCertificateChain: nil
+                    )
+
+                    // First in the pipeline, so that it sees the events the QUIC stack fires into the connection channel
+                    // before any other handler can consume them.
+                    try connectionChannel.pipeline.syncOperations.addHandler(
+                        ConnectionEventsHandler(connectionContext: context)
+                    )
+
                     let connection = try self.setupHTTP3Connection(
                         http3Configuration: configuration.http3Configuration,
                         connectionChannel: connectionChannel,
                         streamCreator: streamCreator
                     )
-                    connectionsContinuation.yield(HTTP3Connection(channel: connectionChannel, connection: connection))
+                    connectionsContinuation.yield(
+                        HTTP3Connection(channel: connectionChannel, connection: connection, context: context)
+                    )
                 }
             },
             inboundStreamInitializer: { streamChannel in
