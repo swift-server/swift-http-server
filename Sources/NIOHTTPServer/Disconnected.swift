@@ -37,3 +37,12 @@ struct Disconnected<Value: ~Copyable>: ~Copyable, Sendable {
         return unsafe value
     }
 }
+
+extension Disconnected {
+    func holdsValue<Wrapped>() -> Bool where Value == Wrapped? {
+        switch unsafe self.value {
+        case .some(.some): true
+        case .some(.none), .none: false
+        }
+    }
+}
