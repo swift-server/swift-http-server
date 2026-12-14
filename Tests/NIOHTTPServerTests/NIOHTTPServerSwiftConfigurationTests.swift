@@ -687,6 +687,27 @@ struct NIOHTTPServerSwiftConfigurationTests {
                 #expect(quic == .defaults)
             }
 
+            @Test("vectorReadMessageCount is read")
+            @available(anyAppleOS 27.0, *)
+            func vectorReadMessageCount() throws {
+                let snapshot = ConfigReader(provider: InMemoryProvider(values: ["vectorReadMessageCount": 128]))
+                    .snapshot()
+                let quic = try NIOHTTPServerConfiguration.HTTP3.QUICConfiguration(config: snapshot)
+                #expect(quic.vectorReadMessageCount == 128)
+            }
+
+            @Test("Out-of-range vectorReadMessageCount throws", arguments: [-1, 1025])
+            @available(anyAppleOS 27.0, *)
+            func vectorReadMessageCountOutOfRange(count: Int) throws {
+                let provider = InMemoryProvider(values: [
+                    "vectorReadMessageCount": ConfigValue(.int(count), isSecret: false)
+                ])
+                let snapshot = ConfigReader(provider: provider).snapshot()
+                #expect(throws: NIOHTTPServerConfigurationError.invalidVectorReadMessageCount(count)) {
+                    try NIOHTTPServerConfiguration.HTTP3.QUICConfiguration(config: snapshot)
+                }
+            }
+
             @Test("Durations are extracted as seconds")
             @available(anyAppleOS 27.0, *)
             func durationsExtractedAsSeconds() throws {

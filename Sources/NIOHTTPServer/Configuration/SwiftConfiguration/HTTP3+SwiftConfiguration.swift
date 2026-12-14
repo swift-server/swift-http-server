@@ -83,11 +83,15 @@ extension NIOHTTPServerConfiguration.HTTP3.QUICConfiguration {
     ///    Key Log format. When omitted, keys are not logged.
     /// - `qlog` (optional, default: nil): qlog output configuration. When present, its `path`, `topic`, and
     ///   `description` are required; when omitted, qlog output is disabled.
+    /// - `vectorReadMessageCount` (int, optional, default: 64): The number of datagrams read from each UDP socket per
+    ///   syscall. Must be between 0 and 1024; `0` and `1` disable vector reads. Only has an effect on Linux, FreeBSD
+    ///   and Android.
     ///
     /// - Throws:
     ///   - If `keyExchangeGroup` is specified with an invalid value, or;
     ///   - When `qlog` is partially specified, or;
-    ///   - When both `initialPacketSize` keys are specified.
+    ///   - When both `initialPacketSize` keys are specified, or;
+    ///   - When `vectorReadMessageCount` is outside `0...1024`.
     ///
     /// - SeeAlso: ``NIOHTTPServerConfiguration/HTTP3/QUICConfiguration``.
     ///
@@ -103,6 +107,9 @@ extension NIOHTTPServerConfiguration.HTTP3.QUICConfiguration {
                 try config.requiredString(forKey: "keyExchangeGroup", as: KeyExchangeGroupKind.self)
             )
         }
+
+        let vectorReadMessageCount = config.int(forKey: "vectorReadMessageCount", default: 64)
+        try Self.validateVectorReadMessageCount(vectorReadMessageCount)
 
         self.init(
             serverName: "",
@@ -127,7 +134,8 @@ extension NIOHTTPServerConfiguration.HTTP3.QUICConfiguration {
             keepAliveInterval: config.int(forKey: "keepAliveInterval").map { .seconds($0) },
             sendRetry: config.bool(forKey: "sendRetry", default: false),
             keyLogPath: config.string(forKey: "keyLogPath"),
-            qLogConfiguration: try QLogConfiguration(config: config.scoped(to: "qlog"))
+            qLogConfiguration: try QLogConfiguration(config: config.scoped(to: "qlog")),
+            vectorReadMessageCount: vectorReadMessageCount
         )
     }
 }

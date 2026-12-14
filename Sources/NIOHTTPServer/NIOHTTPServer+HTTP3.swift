@@ -255,6 +255,9 @@ extension NIOHTTPServer {
         }
     }
 
+    /// The largest datagram a vector read can receive, matching NIO's default datagram receive buffer size.
+    private static var maximumVectorReadDatagramSize: Int { 2048 }
+
     /// Provides a configured HTTP/3 channel and the sequence of its inbound connections. The underlying socket is
     /// closed when either returning or throwing from the `body` closure.
     func withHTTP3Channel(
@@ -270,6 +273,22 @@ extension NIOHTTPServer {
         if socket.sharesPort {
             bootstrap = bootstrap.channelOption(ChannelOptions.socketOption(.so_reuseport), value: 1)
         }
+
+        // Vector reads (`recvmmsg`) are only supported on these platforms.
+        #if os(Linux) || os(FreeBSD) || os(Android)
+        let vectorReadMessageCount = configuration.http3Configuration.quicConfiguration.vectorReadMessageCount
+        if vectorReadMessageCount > 1 {
+            bootstrap =
+                bootstrap
+                .channelOption(.datagramVectorReadMessageCount, value: vectorReadMessageCount)
+                .channelOption(
+                    .recvAllocator,
+                    value: FixedSizeRecvByteBufferAllocator(
+                        capacity: vectorReadMessageCount * Self.maximumVectorReadDatagramSize
+                    )
+                )
+        }
+        #endif
 
         let quicChannel: any Channel
         let connectionStream: AsyncStream<HTTP3Connection>

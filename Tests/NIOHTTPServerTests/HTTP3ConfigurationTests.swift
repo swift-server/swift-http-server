@@ -55,6 +55,37 @@ struct HTTP3ConfigurationTests {
         #expect(config.quicConfiguration.sendRetry == true)
     }
 
+    @Test("QUIC vector reads default to 64 datagrams per read")
+    @available(anyAppleOS 27.0, *)
+    func vectorReadMessageCountDefault() {
+        #expect(NIOHTTPServerConfiguration.HTTP3.QUICConfiguration.defaults.vectorReadMessageCount == 64)
+    }
+
+    @Test("vectorReadMessageCount accepts the boundaries of its valid range")
+    @available(anyAppleOS 27.0, *)
+    func vectorReadMessageCountBoundaries() {
+        var quic = NIOHTTPServerConfiguration.HTTP3.QUICConfiguration.defaults
+        quic.vectorReadMessageCount = 0
+        #expect(quic.vectorReadMessageCount == 0)
+        quic.vectorReadMessageCount = 1
+        #expect(quic.vectorReadMessageCount == 1)
+        quic.vectorReadMessageCount = 1024
+        #expect(quic.vectorReadMessageCount == 1024)
+    }
+
+    @Test("Setting an out-of-range vectorReadMessageCount is a precondition failure")
+    @available(anyAppleOS 27.0, *)
+    func vectorReadMessageCountOutOfRangeFails() async {
+        await #expect(processExitsWith: .failure) {
+            var quic = NIOHTTPServerConfiguration.HTTP3.QUICConfiguration.defaults
+            quic.vectorReadMessageCount = -1
+        }
+        await #expect(processExitsWith: .failure) {
+            var quic = NIOHTTPServerConfiguration.HTTP3.QUICConfiguration.defaults
+            quic.vectorReadMessageCount = 1025
+        }
+    }
+
     @Suite
     struct ConnectionSettingsTests {
         @Test("SETTINGS_ENABLE_CONNECT_PROTOCOL is only advertised when enabled", arguments: [false, true])

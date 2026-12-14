@@ -201,6 +201,25 @@ extension NIOHTTPServerConfiguration.HTTP3 {
         /// debugging and analysis.
         public var qLogConfiguration: QLogConfiguration?
 
+        /// The number of datagrams the server reads from each UDP socket per syscall.
+        ///
+        /// Values greater than `1` enable vector reads (`recvmmsg`), which receive up to this many datagrams in a
+        /// single syscall. `0` and `1` disable vector reads, reading one datagram at a time.
+        ///
+        /// The value must be between `0` and `1024`. Setting a value outside that range is a precondition failure.
+        ///
+        /// - Note: This only has an effect on Linux, FreeBSD and Android. On other platforms the server always reads
+        ///   one datagram at a time.
+        ///
+        /// - Note: Each datagram may be at most 2048 bytes. The server allocates a receive buffer of
+        ///   `vectorReadMessageCount * 2048` bytes, which is rounded up to the next power of two. Powers of two
+        ///   therefore use memory most efficiently.
+        public var vectorReadMessageCount: Int {
+            didSet {
+                self.preconditionValidVectorReadMessageCount()
+            }
+        }
+
         /// Builds the datagram socket group for each HTTP/3 bind target, or `nil` to bind a single socket per
         /// bind target.
         ///
@@ -227,6 +246,7 @@ extension NIOHTTPServerConfiguration.HTTP3 {
         /// - `sendRetry`: `false`.
         /// - `keyLogPath`: `nil` (TLS session keys are not logged).
         /// - `qLogConfiguration`: `nil` (qlog is not enabled).
+        /// - `vectorReadMessageCount`: 64.
         public static var defaults: Self {
             Self(
                 // SwiftTLS currently just ignores the `serverName` sent in the ClientHello. This default configuration
@@ -244,8 +264,29 @@ extension NIOHTTPServerConfiguration.HTTP3 {
                 keepAliveInterval: nil,
                 sendRetry: false,
                 keyLogPath: nil,
-                qLogConfiguration: nil
+                qLogConfiguration: nil,
+                vectorReadMessageCount: 64
             )
+        }
+
+        /// The valid values for ``vectorReadMessageCount``.
+        static let validVectorReadMessageCounts: ClosedRange<Int> = 0...1024
+
+        /// Throws if `count` is not a valid ``vectorReadMessageCount``.
+        static func validateVectorReadMessageCount(_ count: Int) throws {
+            if Self.validVectorReadMessageCounts.contains(count) {
+                return
+            }
+            throw NIOHTTPServerConfigurationError.invalidVectorReadMessageCount(count)
+        }
+
+        /// Validates ``vectorReadMessageCount``, and triggers a `preconditionFailure` if it is invalid.
+        private func preconditionValidVectorReadMessageCount() {
+            do {
+                try Self.validateVectorReadMessageCount(self.vectorReadMessageCount)
+            } catch {
+                preconditionFailure("\(error)")
+            }
         }
     }
 }

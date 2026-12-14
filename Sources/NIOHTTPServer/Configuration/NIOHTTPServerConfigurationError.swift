@@ -26,6 +26,7 @@ enum NIOHTTPServerConfigurationError: Error, Equatable, CustomStringConvertible 
     case datagramSocketGroupCountOutOfRange(requested: Int, available: Int)
     case tlsHandshakeLimitRequiresTLS
     case invalidConnectionLimit(name: String, requirement: String)
+    case invalidVectorReadMessageCount(Int)
 
     var description: String {
         switch self {
@@ -61,6 +62,9 @@ enum NIOHTTPServerConfigurationError: Error, Equatable, CustomStringConvertible 
 
         case .invalidConnectionLimit(let name, let requirement):
             "Invalid configuration: `\(name)` must be \(requirement)."
+
+        case .invalidVectorReadMessageCount(let count):
+            "Invalid configuration: vectorReadMessageCount must be between 0 and 1024, got \(count)."
         }
     }
 }
