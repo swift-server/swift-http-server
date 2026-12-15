@@ -90,7 +90,8 @@ let package = Package(
         .library(
             name: "NIOHTTPServer",
             targets: ["NIOHTTPServer"]
-        )
+        ),
+        .library(name: "HTTPServerWebSockets", targets: ["HTTPServerWebSockets"]),
     ],
     traits: traits,
     dependencies: [
@@ -99,6 +100,7 @@ let package = Package(
             .upToNextMinor(from: "0.3.0")
         ),
         .package(url: "https://github.com/apple/swift-distributed-tracing.git", from: "1.4.1"),
+        .package(url: "https://github.com/apple/swift-crypto.git", from: "5.0.0"),
         .package(url: "https://github.com/apple/swift-certificates.git", from: "1.19.3"),
         .package(url: "https://github.com/apple/swift-log.git", from: "1.14.0"),
         .package(url: "https://github.com/apple/swift-nio.git", from: "2.103.0"),
@@ -184,6 +186,16 @@ let package = Package(
             ],
             swiftSettings: extraSettings
         ),
+        .target(
+            name: "HTTPServerWebSockets",
+            dependencies: [
+                "NIOHTTPServer",
+                .product(name: "HTTPAPIs", package: "swift-http-api-proposal"),
+                .product(name: "Crypto", package: "swift-crypto"),
+                .product(name: "ServiceLifecycle", package: "swift-service-lifecycle"),
+            ],
+            swiftSettings: extraSettings
+        ),
         .testTarget(
             name: "NIOHTTPServerTests",
             dependencies: [
@@ -191,6 +203,7 @@ let package = Package(
                 .product(name: "SystemPackage", package: "swift-system"),
                 .product(name: "ServiceLifecycle", package: "swift-service-lifecycle"),
                 .product(name: "ServiceLifecycleTestKit", package: "swift-service-lifecycle"),
+                "HTTPServerWebSockets",
                 "NIOHTTPServer",
             ]
         ),

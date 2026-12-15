@@ -1,0 +1,253 @@
+//===----------------------------------------------------------------------===//
+//
+// This source file is part of the Swift HTTP Server open source project
+//
+// Copyright (c) 2026 Apple Inc. and the Swift HTTP Server project authors
+// Licensed under Apache License v2.0
+//
+// See LICENSE.txt for license information
+// See CONTRIBUTORS.txt for the list of Swift HTTP Server project authors
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+//===----------------------------------------------------------------------===//
+
+import BasicContainers
+import HTTPAPIs
+import HTTPServerWebSockets
+import HTTPTypes
+import Logging
+import NIOCore
+import NIOHPACK
+import NIOHTTP2
+import NIOHTTPServer
+import NIOHTTPTypes
+import Testing
+
+#if HTTP3
+import NIOHTTP3
+#endif
+
+@Suite
+struct WebSocketConnectTests {
+    @available(anyAppleOS 27.0, *)
+    #if HTTP3
+    @Test(
+        "WebSocket survives the body deadline",
+        .timeLimit(.minutes(1)),
+        arguments: [NIOHTTPServer.HTTPVersion.http2, .http3]
+    )
+    #else
+    @Test("WebSocket survives the body deadline", .timeLimit(.minutes(1)), arguments: [NIOHTTPServer.HTTPVersion.http2])
+    #endif
+    func echo(_ version: NIOHTTPServer.HTTPVersion) async throws {
+        var (server, client) = try TestHelpers.makeServerAndClientConfiguration(
+            for: version,
+            clientLogger: Logger(label: "WebSocketConnectTests.client"),
+            serverLogger: Logger(label: "WebSocketConnectTests.server")
+        ) { configuration in
+            configuration.connectionTimeouts.readBody = .milliseconds(200)
+            if version == .http2 {
+                configuration.supportedHTTPVersions = [.http2(config: .init(enableConnectProtocol: true))]
+            }
+            #if HTTP3
+            if version == .http3 {
+                var h3 = NIOHTTPServerConfiguration.HTTP3.defaults
+                h3.connectionSettings.enableConnectProtocol = true
+                configuration.supportedHTTPVersions = [.http3(config: h3)]
+            }
+            #endif
+        }
+
+        let negotiation = client.observeExtendedConnect()
+        try await TestHelpers.withClientServerRequestChannel(
+            clientConfiguration: client,
+            server: server,
+            serverHandler: HTTPServerClosureRequestHandler { request, context, reader, sender in
+                let handshake = try #require(
+                    NIOHTTPServer.WebSocketUpgradeRequest(request, httpVersion: context.httpVersion)
+                )
+                try await sender.acceptWebSocketUpgrade(handshake, reader: reader) { inbound, outbound in
+                    for try await message in inbound {
+                        try await outbound.send(message)
+                    }
+                }
+            }
+        ) { _, inbound, outbound in
+            var responses = inbound.makeAsyncIterator()
+            var request = HTTPRequest(method: .connect, scheme: "https", authority: "localhost", path: "/echo")
+            request.extendedConnectProtocol = "websocket"
+            request.headerFields[.secWebSocketVersion] = "13"
+            let advertised = await negotiation.first(where: { _ in true })
+            try #require(advertised == true)
+            try await outbound.write(.head(request))
+            guard case .head(let response) = try await responses.next() else {
+                Issue.record("Expected response headers before tunnel data")
+                return
+            }
+            try #require(response.status == .ok)
+            #expect(response.headerFields[.connection] == nil)
+            #expect(response.headerFields[.upgrade] == nil)
+            #expect(response.headerFields[.contentLength] == nil)
+            #expect(response.headerFields[.secWebSocketAccept] == nil)
+
+            // Keep the request direction open past the HTTP body deadline, then send masked "hi".
+            try await Task.sleep(for: .milliseconds(450))
+            try await outbound.write(.body(ByteBuffer(bytes: [0x81, 0x82, 1, 2, 3, 4, 105, 107])))
+            var echo: [UInt8] = []
+            while echo.count < 4 {
+                guard case .body(let bytes) = try await responses.next() else {
+                    Issue.record("Expected echo before stream end")
+                    return
+                }
+                echo.append(contentsOf: bytes.readableBytesView)
+            }
+            try #require(echo == [0x81, 2, 104, 105])
+
+            // Send a masked Close(1000) and finish our direction immediately.
+            // The separate HTTP/2 test below exercises a peer that waits to finish.
+            try await outbound.write(.body(ByteBuffer(bytes: [0x88, 0x82, 1, 2, 3, 4, 2, 234])))
+            try await outbound.write(.end(nil))
+            var close: [UInt8] = []
+            while close.count < 4 {
+                guard case .body(let bytes) = try await responses.next() else {
+                    Issue.record("Expected a Close reply before stream end")
+                    return
+                }
+                close.append(contentsOf: bytes.readableBytesView)
+            }
+            try #require(close == [0x88, 2, 3, 232])
+            let end = try await responses.next()
+            #expect(end == .end(nil))
+        }
+    }
+}
+
+extension WebSocketConnectTests {
+    @available(anyAppleOS 27.0, *)
+    @Test("HTTP/2 peer waits for server END_STREAM before sending its own", .timeLimit(.minutes(1)))
+    func delayedFinish() async throws {
+        var (server, client) = try TestHelpers.makeServerAndClientConfiguration(
+            for: .http2,
+            clientLogger: Logger(label: "WebSocketConnectTests.client"),
+            serverLogger: Logger(label: "WebSocketConnectTests.server")
+        ) { configuration in
+            configuration.supportedHTTPVersions = [.http2(config: .init(enableConnectProtocol: true))]
+        }
+        let negotiation = client.observeExtendedConnect()
+        try await TestHelpers.withClientServerConnection(
+            clientConfiguration: client,
+            server: server,
+            serverHandler: HTTPServerClosureRequestHandler { request, context, reader, sender in
+                let handshake = try #require(
+                    NIOHTTPServer.WebSocketUpgradeRequest(request, httpVersion: context.httpVersion)
+                )
+                try await sender.acceptWebSocketUpgrade(handshake, reader: reader) { inbound, _ in
+                    for try await _ in inbound {}
+                }
+            }
+        ) { _, connection in
+            let stream = try await connection.makeRawHTTP2RequestStream()
+            try await stream.executeThenClose { inbound, outbound in
+                let headers: HPACKHeaders = [
+                    ":method": "CONNECT",
+                    ":scheme": "https",
+                    ":authority": "localhost",
+                    ":path": "/echo",
+                    ":protocol": "websocket",
+                    "sec-websocket-version": "13",
+                ]
+                let advertised = await negotiation.first(where: { _ in true })
+                try #require(advertised == true)
+                try await outbound.write(.headers(.init(headers: headers, endStream: false)))
+                var receivedClose: [UInt8] = []
+                var sawEnd = false
+                var finishFailed = false
+                for try await payload in inbound {
+                    switch payload {
+                    case .headers(let head):
+                        try #require(head.headers.first(name: ":status") == "200")
+                        let close = ByteBuffer(bytes: [0x88, 0x82, 1, 2, 3, 4, 2, 234])
+                        try await outbound.write(.data(.init(data: .byteBuffer(close), endStream: false)))
+                    case .data(let data):
+                        if case .byteBuffer(let buffer) = data.data {
+                            receivedClose.append(contentsOf: buffer.readableBytesView)
+                        }
+                        if data.endStream {
+                            sawEnd = true
+                            #expect(receivedClose == [0x88, 2, 3, 232])
+                            // Let a premature reset become visible even on a fast loopback connection.
+                            try await Task.sleep(for: .milliseconds(150))
+                            do {
+                                try await outbound.write(.data(.init(data: .byteBuffer(ByteBuffer()), endStream: true)))
+                            } catch {
+                                // Continue to inspect any queued RST_STREAM before reporting a generic I/O error.
+                                finishFailed = true
+                            }
+                        }
+                    case .rstStream(let code):
+                        Issue.record(
+                            "Unexpected RST_STREAM after WebSocket Close (END_STREAM seen = \(sawEnd)), code \(code)"
+                        )
+                        return
+                    default:
+                        break
+                    }
+                }
+                #expect(!finishFailed)
+                #expect(sawEnd)
+            }
+        }
+    }
+}
+
+@available(anyAppleOS 27.0, *)
+extension TestClientConnection.Configuration {
+    fileprivate mutating func observeExtendedConnect() -> AsyncStream<Bool> {
+        let (values, result) = AsyncStream.makeStream(of: Bool.self, bufferingPolicy: .bufferingOldest(1))
+        let isHTTP2 = self.httpVersion == .http2
+        let previous = self.additionalConnectionChannelInitializer
+        self.additionalConnectionChannelInitializer = { channel in
+            try previous?(channel)
+            try channel.pipeline.syncOperations.addHandler(ConnectSettingsObserver(isHTTP2: isHTTP2, result: result))
+        }
+        return values
+    }
+}
+
+/// Wait for the peer to advertise Extended CONNECT before issuing a WebSocket request.
+@available(anyAppleOS 27.0, *)
+private final class ConnectSettingsObserver: ChannelInboundHandler {
+    typealias InboundIn = HTTP2Frame
+
+    private let isHTTP2: Bool
+    private let result: AsyncStream<Bool>.Continuation
+
+    init(isHTTP2: Bool, result: AsyncStream<Bool>.Continuation) {
+        self.isHTTP2 = isHTTP2
+        self.result = result
+    }
+
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        if self.isHTTP2, case .settings(.settings(let settings)) = self.unwrapInboundIn(data).payload {
+            self.result.yield(settings.contains { $0.parameter == .enableConnectProtocol && $0.value == 1 })
+            self.result.finish()
+        }
+        context.fireChannelRead(data)
+    }
+
+    #if HTTP3
+    func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
+        if let settings = event as? ReceivedSettings {
+            self.result.yield(settings.extendedConnectSupported)
+            self.result.finish()
+        }
+        context.fireUserInboundEventTriggered(event)
+    }
+    #endif
+
+    func channelInactive(context: ChannelHandlerContext) {
+        self.result.finish()
+        context.fireChannelInactive()
+    }
+}

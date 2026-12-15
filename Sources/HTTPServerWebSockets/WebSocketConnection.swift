@@ -1,0 +1,410 @@
+//===----------------------------------------------------------------------===//
+//
+// This source file is part of the Swift HTTP Server open source project
+//
+// Copyright (c) 2026 Apple Inc. and the Swift HTTP Server project authors
+// Licensed under Apache License v2.0
+//
+// See LICENSE.txt for license information
+// See CONTRIBUTORS.txt for the list of Swift HTTP Server project authors
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+//===----------------------------------------------------------------------===//
+
+import BasicContainers
+import HTTPAPIs
+import NIOHTTPServer
+import ServiceLifecycle
+import Synchronization
+
+@available(anyAppleOS 27.0, *)
+extension NIOHTTPServer {
+    /// One task owns each direction. The reader processes control frames even when
+    /// the route is idle. A stalled consumer has a bounded allowance of eight messages.
+    final class WebSocketConnection: Sendable {
+        fileprivate struct ReadSide: ~Copyable {
+            var reader: UpgradedReader
+            var decoder: WebSocketFrameDecoder
+
+            /// The message being reassembled from fragments, if one has been started.
+            var fragments: (isText: Bool, bytes: [UInt8])?
+
+            /// A spare buffer, swapped with the reader's on every read so that neither side allocates per read.
+            var spare = UniqueArray<UInt8>()
+
+            /// Whether the peer has stopped sending.
+            var reachedEnd = false
+        }
+
+        private final class Ticket: Sendable {}
+        private struct Frame: Sendable {
+            let id: Ticket
+            let bytes: [UInt8]
+            let completion: CheckedContinuation<Void, any Error>
+        }
+        private struct Output {
+            var pending: [Frame] = []
+            var byteCount = 0
+            var closing = false
+            var stopped = false
+        }
+
+        private let configuration: WebSocketConfiguration
+        private let control: TunnelControl
+        private let reader: Mutex<ReadSide?>
+        private let writer: Mutex<UpgradedWriter?>
+        private let output = Mutex(Output())
+        private let wakeWriter = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        private let readerDone = AsyncStream<Void>.makeStream()
+        private let messages = AsyncThrowingStream<WebSocketMessage, any Error>.makeStream(
+            bufferingPolicy: .bufferingOldest(8)
+        )
+        private let claimed = Mutex(false)
+        private let reading = Mutex(false)
+        private let receivedClose = Mutex<WebSocketCloseFrame?>(nil)
+
+        init(
+            reader: consuming sending UpgradedReader,
+            writer: consuming sending UpgradedWriter,
+            configuration: WebSocketConfiguration
+        ) {
+            self.configuration = configuration
+            self.control = writer.control
+            self.reader = Mutex(
+                ReadSide(
+                    reader: reader,
+                    decoder: WebSocketFrameDecoder(maxPayloadSize: configuration.maxMessageSize)
+                )
+            )
+            self.writer = Mutex(writer)
+        }
+
+        var peerClose: WebSocketCloseFrame? {
+            self.receivedClose.withLock { $0 }
+        }
+
+        func claimReader() -> Bool {
+            self.claimed.withLock {
+                guard !$0 else { return false }
+                $0 = true
+                return true
+            }
+        }
+
+        func nextMessage() async throws -> WebSocketMessage? {
+            guard
+                self.reading.withLock({ busy in
+                    guard !busy else { return false }
+                    busy = true
+                    return true
+                })
+            else { throw WebSocketError.concurrentRead }
+            defer { self.reading.withLock { $0 = false } }
+            var iterator = self.messages.stream.makeAsyncIterator()
+            return try await iterator.next()
+        }
+
+        func run<Result>(
+            _ body: (WebSocketInbound, WebSocketOutbound) async throws -> Result
+        ) async throws -> Result {
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                group.addTask { await self.runWriter() }
+                group.addTask { await self.runReader() }
+                group.addTask { await self.closeWhenServerShutsDown() }
+                defer {
+                    self.stopWriter()
+                    group.cancelAll()
+                }
+                let result: Result
+                do {
+                    result = try await body(WebSocketInbound(connection: self), WebSocketOutbound(connection: self))
+                } catch {
+                    let code: WebSocketCloseCode = error is CancellationError ? .goingAway : .internalError
+                    await self.close(code: code)
+                    throw error
+                }
+                await self.close(code: .normalClosure)
+                return result
+            }
+        }
+
+        private func close(code: WebSocketCloseCode) async {
+            try? await self.sendClose(code: code, reason: "")
+            for await _ in self.readerDone.stream {}
+        }
+
+        private func closeWhenServerShutsDown() async {
+            do { try await gracefulShutdown() } catch { return }
+            try? await self.sendClose(code: .goingAway, reason: "")
+        }
+
+        private func runReader() async {
+            defer { self.readerDone.continuation.finish() }
+            guard var side = self.reader.withLock({ $0.take() }) else { return }
+            do {
+                while let message = try await self.readMessage(from: &side) {
+                    if self.output.withLock({ $0.closing }) { continue }
+                    guard case .enqueued = self.messages.continuation.yield(message) else {
+                        try? await self.sendClose(code: .policyViolation, reason: "Reader stalled")
+                        throw WebSocketError.bufferFull
+                    }
+                }
+                self.messages.continuation.finish()
+            } catch {
+                self.messages.continuation.finish(throwing: error)
+            }
+        }
+
+        private func stopWriter() {
+            let frames = self.output.withLock { state in
+                state.stopped = true
+                state.byteCount = 0
+                let frames = state.pending
+                state.pending = []
+                return frames
+            }
+            self.wakeWriter.continuation.finish()
+            for frame in frames { frame.completion.resume(throwing: WebSocketError.closed) }
+        }
+
+        private func takeFrame() -> Frame? {
+            self.output.withLock { state in
+                guard !state.pending.isEmpty else { return nil }
+                let frame = state.pending.removeFirst()
+                state.byteCount -= frame.bytes.count
+                return frame
+            }
+        }
+
+        private func runWriter() async {
+            defer { self.stopWriter() }
+            guard var writer = self.writer.withLock({ $0.take() }) else { return }
+            var buffer = UniqueArray<UInt8>()
+            for await _ in self.wakeWriter.stream {
+                while let frame = self.takeFrame() {
+                    do {
+                        buffer.append(copying: frame.bytes.span)
+                        try await writer.write(buffer: &buffer)
+                        frame.completion.resume()
+                    } catch {
+                        frame.completion.resume(throwing: error)
+                        self.control.abort()
+                        return
+                    }
+                }
+            }
+        }
+
+        private func cancelPending(_ id: Ticket) {
+            let frame = self.output.withLock { state -> Frame? in
+                guard let index = state.pending.firstIndex(where: { $0.id === id }) else { return nil }
+                let frame = state.pending.remove(at: index)
+                state.byteCount -= frame.bytes.count
+                return frame
+            }
+            frame?.completion.resume(throwing: CancellationError())
+        }
+
+        private func write(_ bytes: [UInt8], isClose: Bool = false, isPong: Bool = false) async throws {
+            let id = Ticket()
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (completion: CheckedContinuation<Void, any Error>) in
+                    let failure = self.output.withLock { state -> (any Error)? in
+                        if Task.isCancelled { return CancellationError() }
+                        guard !state.stopped, !state.closing || isPong else { return WebSocketError.closed }
+                        // Reserve capacity for the first Close even when all data slots are occupied.
+                        guard isClose || (state.pending.count < 32 && bytes.count <= (4 << 20) - state.byteCount)
+                        else { return WebSocketError.bufferFull }
+                        if isClose {
+                            state.closing = true
+                            self.control.limitLifetime(to: self.configuration.closeTimeout)
+                        }
+                        state.pending.append(Frame(id: id, bytes: bytes, completion: completion))
+                        state.byteCount += bytes.count
+                        return nil
+                    }
+                    if let failure {
+                        completion.resume(throwing: failure)
+                    } else {
+                        self.wakeWriter.continuation.yield(())
+                    }
+                }
+            } onCancel: {
+                if !isClose { self.cancelPending(id) }
+            }
+        }
+
+        func send(text: String) async throws {
+            guard text.utf8.count <= (4 << 20) - 10 else { throw WebSocketError.bufferFull }
+            try await self.write(WebSocketFrameEncoder.frame(.text, payload: text.utf8))
+        }
+
+        func send(binary: some Collection<UInt8>) async throws {
+            guard binary.count <= (4 << 20) - 10 else { throw WebSocketError.bufferFull }
+            try await self.write(WebSocketFrameEncoder.frame(.binary, payload: binary))
+        }
+
+        func sendPing(_ payload: some Collection<UInt8>) async throws {
+            guard payload.count <= 125 else { throw WebSocketError.invalidControlFrame }
+            try await self.write(WebSocketFrameEncoder.frame(.ping, payload: payload))
+        }
+
+        func sendClose(code: WebSocketCloseCode, reason: String) async throws {
+            guard code.isValidOnTheWire, code.rawValue != 1010, reason.utf8.count <= 123 else {
+                throw WebSocketError.invalidControlFrame
+            }
+            try await self.write(WebSocketFrameEncoder.closeFrame(code: code.rawValue, reason: reason), isClose: true)
+        }
+
+        private func readMessage(from side: inout ReadSide) async throws -> WebSocketMessage? {
+            while true {
+                let frame: WebSocketFrame?
+                do {
+                    frame = try side.decoder.nextFrame()
+                } catch {
+                    throw await self.rejecting(WebSocketError(error))
+                }
+
+                guard let frame else {
+                    guard !side.reachedEnd else {
+                        throw WebSocketError.abnormalClosure
+                    }
+                    try await self.fill(&side)
+                    continue
+                }
+
+                switch frame.opcode {
+                case .ping:
+                    // A Pong that cannot be sent means the WebSocket is closing, which the reader will find out
+                    // about on its own.
+                    do {
+                        try await self.write(WebSocketFrameEncoder.frame(.pong, payload: frame.payload), isPong: true)
+                    } catch {
+                        try? await self.sendClose(code: .policyViolation, reason: "Writer stalled")
+                        throw error
+                    }
+
+                case .pong:
+                    ()
+
+                case .close:
+                    let close: WebSocketCloseFrame
+                    do {
+                        close = try Self.parseClose(frame.payload)
+                    } catch {
+                        throw await self.rejecting(error)
+                    }
+                    self.receivedClose.withLock { $0 = close }
+                    // Answer with a Close frame of our own, unless ours is what the peer is answering.
+                    try? await self.sendClose(
+                        code: close.code == 1010 ? .normalClosure : close.code ?? .normalClosure,
+                        reason: ""
+                    )
+                    return nil
+
+                case .text, .binary, .continuation:
+                    do {
+                        if let message = try side.assemble(frame, maxMessageSize: self.configuration.maxMessageSize) {
+                            return message
+                        }
+                    } catch {
+                        throw await self.rejecting(error)
+                    }
+                }
+            }
+        }
+
+        /// Reads more bytes from the peer into the decoder.
+        private func fill(_ side: inout ReadSide) async throws {
+            var incoming = UniqueArray<UInt8>()
+            swap(&incoming, &side.spare)
+
+            // The closure only swaps buffers, so that it captures nothing but these two locals.
+            var reachedEnd = false
+            do {
+                try await side.reader.read { buffer, finalElement in
+                    reachedEnd = finalElement != nil
+                    swap(&buffer, &incoming)
+                }
+            } catch {
+                switch error {
+                case .first(let failure): throw failure
+                }
+            }
+
+            side.decoder.append(incoming.span)
+            incoming.removeAll()
+            swap(&incoming, &side.spare)
+            side.reachedEnd = reachedEnd
+        }
+
+        /// Tells the peer what it did wrong, where the error is the peer's doing, and hands the error back to throw.
+        private func rejecting(_ error: WebSocketError) async -> WebSocketError {
+            if let code = error.closeCode {
+                try? await self.sendClose(code: code, reason: "")
+            }
+            return error
+        }
+
+        private static func parseClose(_ payload: [UInt8]) throws(WebSocketError) -> WebSocketCloseFrame {
+            guard !payload.isEmpty else {
+                return WebSocketCloseFrame(code: nil)
+            }
+            // A status code is two bytes, so a single byte is neither nothing nor a code.
+            guard payload.count >= 2 else { throw .protocolViolation }
+
+            let code = WebSocketCloseCode(rawValue: UInt16(payload[0]) << 8 | UInt16(payload[1]))
+            guard code.isValidOnTheWire else { throw .protocolViolation }
+            guard let reason = String(validating: payload[2...], as: UTF8.self) else {
+                throw .invalidPayloadData
+            }
+            return WebSocketCloseFrame(code: code, reason: reason)
+        }
+    }
+}
+
+@available(anyAppleOS 27.0, *)
+extension NIOHTTPServer.WebSocketConnection.ReadSide {
+    /// Adds a data frame to the message being reassembled.
+    ///
+    /// - Returns: The message, if `frame` completed one.
+    fileprivate mutating func assemble(
+        _ frame: WebSocketFrame,
+        maxMessageSize: Int
+    ) throws(NIOHTTPServer.WebSocketError) -> NIOHTTPServer.WebSocketMessage? {
+        let isText: Bool
+        var bytes: [UInt8]
+
+        switch frame.opcode {
+        case .text, .binary:
+            // A new message cannot start while another is still missing its last fragment.
+            guard self.fragments == nil else { throw .protocolViolation }
+            isText = frame.opcode == .text
+            bytes = frame.payload
+
+        case .continuation:
+            guard let fragments = self.fragments.take() else { throw .protocolViolation }
+            guard frame.payload.count <= maxMessageSize - fragments.bytes.count else { throw .messageTooBig }
+            isText = fragments.isText
+            bytes = fragments.bytes
+            bytes.append(contentsOf: frame.payload)
+
+        case .close, .ping, .pong:
+            return nil
+        }
+
+        guard frame.isFinal else {
+            self.fragments = (isText, bytes)
+            return nil
+        }
+
+        guard isText else {
+            return .binary(bytes)
+        }
+        guard let text = String(validating: bytes, as: UTF8.self) else {
+            throw .invalidPayloadData
+        }
+        return .text(text)
+    }
+}
