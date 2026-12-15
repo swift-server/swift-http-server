@@ -377,6 +377,16 @@ public struct NIOHTTPServer: HTTPServer {
         Handler.ResponseSender == ResponseSender
     {
         let exchangeState = ExchangeState()
+        var responseSender = ResponseSender(
+            writer: outbound,
+            exchangeState: .init(state: exchangeState),
+            datagramStreamFuture: datagramStreamFuture
+        )
+        responseSender.protocolSwitch = ProtocolSwitchContext(
+            request: request,
+            requestContext: requestContext,
+            shutdownTimeout: self.configuration.gracefulShutdown.maximumGracefulShutdownDuration
+        )
         _ = await self.invokeHandler(
             request: request,
             requestContext: requestContext,
@@ -386,11 +396,7 @@ public struct NIOHTTPServer: HTTPServer {
                 exchangeState: .singleUse(state: exchangeState),
                 datagramStreamFuture: datagramStreamFuture
             ),
-            responseSender: ResponseSender(
-                writer: outbound,
-                exchangeState: .init(state: exchangeState),
-                datagramStreamFuture: datagramStreamFuture
-            ),
+            responseSender: responseSender,
             handler: handler
         )
     }
@@ -410,12 +416,18 @@ public struct NIOHTTPServer: HTTPServer {
         Handler.ResponseSender == ResponseSender
     {
         let exchangeState = ExchangeState()
+        var responseSender = ResponseSender(writer: outbound, exchangeState: .init(state: exchangeState))
+        responseSender.protocolSwitch = ProtocolSwitchContext(
+            request: request,
+            requestContext: requestContext,
+            shutdownTimeout: self.configuration.gracefulShutdown.maximumGracefulShutdownDuration
+        )
         _ = await self.invokeHandler(
             request: request,
             requestContext: requestContext,
             exchangeState: exchangeState,
             requestReader: Reader(iterator: inboundIterator, exchangeState: .singleUse(state: exchangeState)),
-            responseSender: ResponseSender(writer: outbound, exchangeState: .init(state: exchangeState)),
+            responseSender: responseSender,
             handler: handler
         )
     }
@@ -439,7 +451,12 @@ public struct NIOHTTPServer: HTTPServer {
     {
         let exchangeState = reuseCoordinator.state
         let requestReader = reuseCoordinator.makeReader()
-        let responseSender = reuseCoordinator.makeResponseSender()
+        var responseSender = reuseCoordinator.makeResponseSender()
+        responseSender.protocolSwitch = ProtocolSwitchContext(
+            request: request,
+            requestContext: requestContext,
+            shutdownTimeout: self.configuration.gracefulShutdown.maximumGracefulShutdownDuration
+        )
 
         // If the handler failed or didn't conclude the response, the connection cannot be reused.
         guard

@@ -559,7 +559,7 @@ extension NIOHTTPServer {
         // stream is returned alongside the channel, for the request handling to race against.
         let (clientClosed, clientClosedContinuation) = AsyncStream<Void>.makeStream()
         try streamChannel.pipeline.syncOperations.addHandler(
-            ClientClosedMonitor(clientClosed: clientClosedContinuation)
+            ClientClosedMonitor(clientClosed: clientClosedContinuation, isStream: true)
         )
 
         return (

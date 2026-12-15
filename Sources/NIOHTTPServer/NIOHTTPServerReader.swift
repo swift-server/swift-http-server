@@ -178,6 +178,54 @@ extension NIOHTTPServer.Reader.State {
     }
 }
 
+@available(anyAppleOS 27.0, *)
+extension NIOHTTPServer.Reader {
+    /// Gives up the request iterator, so that an exchange switching protocols can carry on reading from the channel.
+    ///
+    /// - Parameter waitingForRequestEnd: Whether to read, and discard, the rest of the request first. HTTP/1.1 needs
+    ///   that, because there the new protocol only starts once the request is over.
+    /// - Returns: The iterator, or `nil` if the reader had already seen the request `.end` and released it to the
+    ///   exchange state.
+    consuming func relinquishIterator(
+        waitingForRequestEnd: Bool,
+        isolation actor: isolated (any Actor)? = #isolation
+    ) async throws -> sending Iterator? {
+        switch consume self.state {
+        case .reading(var reading):
+            if waitingForRequestEnd {
+                // A bounded convenience drain for an HTTP/1 upgrade. A handler expecting
+                // a larger entity must explicitly consume it before entering the switch.
+                var remaining = 16 * 1024
+                var sawEnd = false
+                while !sawEnd {
+                    switch try await reading.iterator.next(isolation: actor) {
+                    case .body(let bytes):
+                        guard bytes.readableBytes <= remaining else { throw ProtocolSwitchError.requestBodyTooLarge }
+                        remaining -= bytes.readableBytes
+                    case .end:
+                        sawEnd = true
+                    case .head:
+                        throw ProtocolSwitchError.unexpectedRequestHead
+                    case .none:
+                        throw RequestBodyReadError.streamEnded
+                    }
+                }
+            }
+
+            // The reader is consumed here and its exchange handle dropped with it, so nothing else can reach the
+            // iterator: the same reasoning as releasing it in `nextRequestPart(isolation:)`.
+            nonisolated(unsafe) let iterator = reading.iterator
+            return unsafe iterator
+
+        case .finished:
+            return nil
+
+        case .failed(let error):
+            throw error
+        }
+    }
+}
+
 @available(*, unavailable)
 extension NIOHTTPServer.Reader: Sendable {}
 

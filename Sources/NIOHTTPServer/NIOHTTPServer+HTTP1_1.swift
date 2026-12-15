@@ -147,9 +147,22 @@ extension NIOHTTPServer {
         channel: any Channel,
         isSecure: Bool
     ) -> EventLoopFuture<HTTPRequestChannelAndCancellationSignal> {
-        channel.pipeline.configureHTTPServerPipeline().flatMapThrowing {
+        // Request .forwardBytes while retaining NIO's paired request decoder and response encoder.
+        // The stock first-request upgrader is removed before the first read. A public leftover
+        // policy in configureHTTPServerPipeline would let us avoid this temporary handler.
+        channel.pipeline.configureHTTPServerPipeline(
+            withServerUpgrade: (upgraders: [], completionHandler: { _ in })
+        ).flatMapThrowing {
+            let pipeline = channel.pipeline.syncOperations
+            let firstRequestUpgrader = try pipeline.handler(type: HTTPServerUpgradeHandler.self)
+            pipeline.removeHandler(firstRequestUpgrader, promise: nil)
+            try pipeline.addHandler(HTTP1UpgradeVersionFilter())
 
             try channel.pipeline.syncOperations.addHandler(HTTP1ToHTTPServerCodec(secure: isSecure))
+            // Passes everything through until a `101 Switching Protocols` goes out, then swaps the HTTP handlers
+            // in front of it for a byte tunnel. It has to sit right behind the codec, so that everything from the
+            // keep-alive handler onwards keeps seeing HTTP parts after the swap.
+            try channel.pipeline.syncOperations.addHandler(HTTP1ProtocolSwitchHandler())
             try channel.pipeline.syncOperations.addHandler(HTTPKeepAliveHandler())
             try channel.pipeline.syncOperations.addTimeoutHandlers(
                 self.configuration.connectionTimeouts,

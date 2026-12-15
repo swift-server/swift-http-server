@@ -300,7 +300,7 @@ extension NIOHTTPServer {
                         // the stream sees everything the connection would.
                         let (clientClosed, clientClosedContinuation) = AsyncStream<Void>.makeStream()
                         try http2StreamChannel.pipeline.syncOperations.addHandler(
-                            ClientClosedMonitor(clientClosed: clientClosedContinuation)
+                            ClientClosedMonitor(clientClosed: clientClosedContinuation, isStream: true)
                         )
 
                         return HTTPRequestChannelAndCancellationSignal(

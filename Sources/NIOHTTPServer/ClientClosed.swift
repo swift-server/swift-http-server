@@ -12,26 +12,59 @@
 //
 //===----------------------------------------------------------------------===//
 
-import NIOConcurrencyHelpers
+import HTTPTypes
 import NIOCore
+import NIOHTTPTypes
 
 /// This channel handler detects a client going away and yields into a continuation that results in the request handler being
 /// cancelled. This allows the request handler to be prevented from doing unnecessary work after the peer has gone away.
-final class ClientClosedMonitor: ChannelInboundHandler, RemovableChannelHandler, Sendable {
-    typealias InboundIn = NIOAny
-    typealias InboundOut = NIOAny
+final class ClientClosedMonitor: ChannelDuplexHandler, RemovableChannelHandler {
+    typealias InboundIn = HTTPRequestPart
+    typealias InboundOut = HTTPRequestPart
+    typealias OutboundIn = HTTPResponsePart
+    typealias OutboundOut = HTTPResponsePart
+
+    private let isStream: Bool
+    private var connect = false
+    private var accepted = false
+    private var sentEnd = false
+    private var receivedEnd = false
 
     private let clientClosed: AsyncStream<Void>.Continuation
 
-    init(clientClosed: AsyncStream<Void>.Continuation) {
+    init(clientClosed: AsyncStream<Void>.Continuation, isStream: Bool = false) {
+        self.isStream = isStream
         self.clientClosed = clientClosed
     }
 
-    // - TODO: HTTP/1.1 on Darwin does not report a socket closing, as NIO registers for EOF
-    // notifications only when `isEarlyEOFDeliveryWorkingOnThisOS` is true, which is hard-coded `false`
-    // on Darwin. This means that this handler has no effect on H1 on Darwin until that bug is resolved.
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        if self.isStream {
+            switch self.unwrapInboundIn(data) {
+            case .head(let request): self.connect = request.method == .connect
+            case .end: self.receivedEnd = true
+            case .body: break
+            }
+        }
+        context.fireChannelRead(data)
+    }
+
+    func write(context: ChannelHandlerContext, data: NIOAny, promise: EventLoopPromise<Void>?) {
+        if self.connect {
+            switch self.unwrapOutboundIn(data) {
+            case .head(let response): self.accepted = response.status.kind == .successful
+            case .end: self.sentEnd = true
+            case .body: break
+            }
+        }
+        context.write(data, promise: promise)
+    }
+
     func channelInactive(context: ChannelHandlerContext) {
-        self.clientClosed.yield()
+        // A completed tunnel also becomes inactive. Cancelling the operation here
+        // races its final read and can discard a successful handler result.
+        if !(self.accepted && self.sentEnd && self.receivedEnd) {
+            self.clientClosed.yield()
+        }
         context.fireChannelInactive()
     }
 }

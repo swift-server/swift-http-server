@@ -113,7 +113,7 @@ final class HTTPKeepAliveHandler: ChannelDuplexHandler {
         case .notStarted:
             // Nothing has been written for this request, so a complete response can still be sent.
             var response = responseIfNotStarted
-            response.headerFields[.connection] = "close"
+            response.headerFields[.connection] = response.headerFields[.upgrade] == nil ? "close" : "close, Upgrade"
             self.closeAfterResponseEnd = true
             self.finalResponseState = .streaming
 
@@ -153,7 +153,11 @@ final class HTTPKeepAliveHandler: ChannelDuplexHandler {
             self.requestEndReceived = false
             // Honor a client `Connection: close` (RFC 9112 §9.6): this is the last
             // request on the connection, so close after the response ends.
-            self.closeAfterResponseEnd = Self.connectionContainsCloseToken(request.headerFields)
+            // The HTTP/1 decoder stops at an upgrade boundary. Only an actual 101
+            // replaces it, so a refusal must explicitly end the connection.
+            self.closeAfterResponseEnd =
+                Self.connectionContainsCloseToken(request.headerFields)
+                || request.asksToSwitchProtocolsOverHTTP1 || request.method == .connect
             self.finalResponseState = .notStarted
         case .body:
             break
@@ -183,6 +187,10 @@ final class HTTPKeepAliveHandler: ChannelDuplexHandler {
             // don't conclude the response, so we remain in `.notStarted` until the
             // final response head is written.
             if case .head(let response) = part, response.status.kind == .informational {
+                if response.status == .switchingProtocols {
+                    self.closeAfterResponseEnd = false
+                    self.finalResponseState = .streaming
+                }
                 context.write(data, promise: promise)
                 return
             }
@@ -191,7 +199,8 @@ final class HTTPKeepAliveHandler: ChannelDuplexHandler {
                 // asked to close, amend the head so the peer sees `Connection: close`.
                 self.finalResponseState = .streaming
                 if self.closeAfterResponseEnd, case .head(var response) = part {
-                    response.headerFields[.connection] = "close"
+                    response.headerFields[.connection] =
+                        response.headerFields[.upgrade] == nil ? "close" : "close, Upgrade"
                     context.write(self.wrapOutboundOut(.head(response)), promise: promise)
                 } else {
                     context.write(data, promise: promise)
@@ -255,7 +264,7 @@ final class HTTPKeepAliveHandler: ChannelDuplexHandler {
         if shouldClose {
             // Amend the head with `Connection: close` before flushing.
             if case .head(var response) = head.part {
-                response.headerFields[.connection] = "close"
+                response.headerFields[.connection] = response.headerFields[.upgrade] == nil ? "close" : "close, Upgrade"
                 head.part = .head(response)
             }
             self.closeAfterResponseEnd = true

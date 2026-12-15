@@ -103,6 +103,14 @@ extension NIOHTTPServer {
             consuming func recordEnd() {
                 self.state.storage.withLock { $0.finishedWriting = true }
             }
+
+            /// Takes back the request iterator that the reader released when it saw the request `.end`.
+            ///
+            /// Used when an HTTP/1.1 exchange switches protocols after its handler already read the request to the
+            /// end: the connection is not going to be reused, so the iterator goes to the new protocol instead.
+            func takeRequestIterator() -> sending Reader.Iterator? {
+                self.state.storage.withLock { $0.iterator.swap(newValue: nil) }
+            }
         }
     }
 
