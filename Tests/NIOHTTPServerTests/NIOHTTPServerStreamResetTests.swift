@@ -13,7 +13,6 @@
 //===----------------------------------------------------------------------===//
 
 import Logging
-import NIOConcurrencyHelpers
 import NIOCore
 import NIOEmbedded
 import NIOHPACK
@@ -57,8 +56,7 @@ struct NIOHTTPServerStreamResetTests {
     func testHTTP1AbortWhileResponseHeadIsBuffered() throws {
         let channel = EmbeddedChannel()
         try channel.connect(to: try .init(ipAddress: "127.0.0.1", port: 0)).wait()
-        let closeFlag = NIOLockedValueBox(false)
-        try channel.pipeline.syncOperations.addHandler(HTTPKeepAliveHandler(closeFlag: closeFlag))
+        try channel.pipeline.syncOperations.addHandler(HTTPKeepAliveHandler())
 
         // The request head arrives but not its `.end`, so a response head gets buffered rather than streamed.
         try channel.writeInbound(
@@ -69,10 +67,7 @@ struct NIOHTTPServerStreamResetTests {
         _ = channel.write(HTTPResponsePart.head(.init(status: .ok)))
 
         NIOHTTPServer.abortRequest(
-            requestContext: .init(
-                connectionContext: .init(httpVersion: .plaintextHTTP1_1, closeBacking: .http1_1(closeFlag: closeFlag)),
-                channel: channel
-            ),
+            requestContext: .init(connectionContext: .init(httpVersion: .plaintextHTTP1_1), channel: channel),
             error: TestError.intentional
         )
         channel.embeddedEventLoop.run()
@@ -105,8 +100,7 @@ struct NIOHTTPServerStreamResetTests {
     func testHTTP1AbortWhileStreaming() throws {
         let channel = EmbeddedChannel()
         try channel.connect(to: try .init(ipAddress: "127.0.0.1", port: 0)).wait()
-        let closeFlag = NIOLockedValueBox(false)
-        try channel.pipeline.syncOperations.addHandler(HTTPKeepAliveHandler(closeFlag: closeFlag))
+        try channel.pipeline.syncOperations.addHandler(HTTPKeepAliveHandler())
 
         // A fully received request means the response streams directly instead of being buffered.
         try channel.writeInbound(
@@ -124,10 +118,7 @@ struct NIOHTTPServerStreamResetTests {
         }
 
         NIOHTTPServer.abortRequest(
-            requestContext: .init(
-                connectionContext: .init(httpVersion: .plaintextHTTP1_1, closeBacking: .http1_1(closeFlag: closeFlag)),
-                channel: channel
-            ),
+            requestContext: .init(connectionContext: .init(httpVersion: .plaintextHTTP1_1), channel: channel),
             error: TestError.intentional
         )
         channel.embeddedEventLoop.run()
@@ -313,10 +304,7 @@ struct NIOHTTPServerStreamResetTests {
         try channel.pipeline.syncOperations.addHandler(recorder)
 
         NIOHTTPServer.abortRequest(
-            requestContext: .init(
-                connectionContext: .init(httpVersion: .http3, closeBacking: .http3(connectionChannel: channel)),
-                channel: channel
-            ),
+            requestContext: .init(connectionContext: .init(httpVersion: .http3), channel: channel),
             error: StreamResetTestError.connectFailed
         )
         channel.embeddedEventLoop.run()
@@ -343,10 +331,7 @@ struct NIOHTTPServerStreamResetTests {
         try channel.pipeline.syncOperations.addHandler(recorder)
 
         NIOHTTPServer.abortRequest(
-            requestContext: .init(
-                connectionContext: .init(httpVersion: .http3, closeBacking: .http3(connectionChannel: channel)),
-                channel: channel
-            ),
+            requestContext: .init(connectionContext: .init(httpVersion: .http3), channel: channel),
             error: TestError.intentional
         )
         channel.embeddedEventLoop.run()

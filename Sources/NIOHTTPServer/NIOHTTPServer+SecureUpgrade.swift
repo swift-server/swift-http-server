@@ -31,7 +31,7 @@ import X509
 extension NIOHTTPServer {
     struct NegotiationResult {
         enum NegotiatedChannel {
-            case http1_1(HTTP1ChildConnection)
+            case http1_1(HTTPRequestChannelAndCancellationSignal)
             case http2(
                 any Channel,
                 NIOHTTP2Handler.AsyncStreamMultiplexer<HTTPRequestChannelAndCancellationSignal>
@@ -98,26 +98,26 @@ extension NIOHTTPServer {
         }
 
         switch result.channel {
-        case .http1_1(let child):
+        case .http1_1(let requestChannel):
             // The dispatcher owns the channel's `executeThenClose` so the
             // `NIOAsyncWriter` is finished cleanly whether or not the
             // connection handler called `handleRequests`.
             do {
-                try await child.asyncChannel.executeThenClose { inbound, outbound in
-                    let context = NIOHTTPServer.makeHTTP1ConnectionContext(
+                try await requestChannel.channel.executeThenClose { inbound, outbound in
+                    let context = ConnectionContext(
                         httpVersion: .http1_1,
-                        requestChannel: child.asyncChannel,
-                        closeFlag: child.closeFlag,
+                        remoteAddress: try? NIOHTTPServer.SocketAddress(requestChannel.channel.channel.remoteAddress),
+                        localAddress: try? NIOHTTPServer.SocketAddress(requestChannel.channel.channel.localAddress),
                         validatedPeerCertificateChain: result.validatedPeerCertificateChain
                     )
                     let connection = Connection(
                         server: self,
                         context: context,
                         httpProtocol: .http1_1(
-                            channel: child.asyncChannel.channel,
+                            channel: requestChannel.channel.channel,
                             inbound: inbound,
                             outbound: outbound,
-                            clientClosed: child.clientClosed
+                            clientClosed: requestChannel.clientClosed
                         )
                     )
                     do {
@@ -168,8 +168,7 @@ extension NIOHTTPServer {
             httpVersion: .http2,
             remoteAddress: try? NIOHTTPServer.SocketAddress(connectionChannel.remoteAddress),
             localAddress: try? NIOHTTPServer.SocketAddress(connectionChannel.localAddress),
-            validatedPeerCertificateChain: validatedPeerCertificateChain,
-            closeBacking: .http2(connectionChannel: connectionChannel)
+            validatedPeerCertificateChain: validatedPeerCertificateChain
         )
     }
 
@@ -372,10 +371,10 @@ extension NIOHTTPServer {
                 return self.setupHTTP1_1Connection(
                     channel: channel,
                     isSecure: true
-                ).map { child in
+                ).map { requestChannel in
                     NegotiationResult(
-                        channel: .http1_1(child),
-                        validatedPeerCertificateChain: child.asyncChannel.channel
+                        channel: .http1_1(requestChannel),
+                        validatedPeerCertificateChain: requestChannel.channel.channel
                             .extractPeerCertificateChain(logger: self.logger)
                     )
                 }

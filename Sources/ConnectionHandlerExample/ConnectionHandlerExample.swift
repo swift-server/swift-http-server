@@ -68,8 +68,25 @@ struct ConnectionHandlerExample {
             // A connection handler runs once per accepted connection and drives the
             // request loop via `connection.handleRequests`. Both the connection
             // handler and the request handler are inline closures.
+            //
+            // This example also shows how a request handler can ask its connection to shut down
+            // gracefully: `/shutdown` makes the server shut that connection down, and only that
+            // connection. In-flight requests get five seconds to finish before the connection is
+            // closed outright.
             try await server.serve { connection, context in
                 var connection = Optional(connection)
+
+                let lifecycle = connection?.lifecycle
+                let (shutdownRequests, requestShutdown) = AsyncStream.makeStream(of: Duration.self)
+                async let shutdownDriver: Void = {
+                    for await gracePeriod in shutdownRequests {
+                        // Let in-flight requests finish, and close the connection outright if they are still not
+                        // done after `gracePeriod`. Use `triggerGracefulShutdown()` to wait indefinitely, or
+                        // `close()` to close straight away.
+                        lifecycle?.triggerGracefulShutdown(forceCloseAfter: gracePeriod)
+                    }
+                }()
+
                 await withLogger(mergingMetadata: [
                     "peer": .string(context.remoteAddress.map { "\($0)" } ?? "unknown"),
                     "http": .string(context.httpVersion.rawValue),
@@ -85,6 +102,14 @@ struct ConnectionHandlerExample {
                             requestLogger.info("request received")
                             defer { requestLogger.info("request completed") }
 
+                            if request.path == "/shutdown" {
+                                requestLogger.info("shutting the connection down gracefully")
+                                // The shutdown is applied asynchronously, so over HTTP/1.1 the response may or may
+                                // not carry `Connection: close`. To guarantee it, wait until the shutdown has been
+                                // applied before responding.
+                                requestShutdown.yield(.seconds(5))
+                            }
+
                             var body = UniqueArray<UInt8>(copying: "Well, hello!".utf8)
                             try await responseSender.take()!.sendAndFinish(
                                 HTTPResponse(status: .ok),
@@ -93,6 +118,10 @@ struct ConnectionHandlerExample {
                         }
                     }
                 }
+
+                // The request loop has ended, so stop the task that applies shutdown requests.
+                requestShutdown.finish()
+                await shutdownDriver
             }
         }
     }

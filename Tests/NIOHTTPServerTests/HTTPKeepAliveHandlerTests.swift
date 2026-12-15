@@ -14,7 +14,6 @@
 
 import BasicContainers
 import Logging
-import NIOConcurrencyHelpers
 import NIOCore
 import NIOEmbedded
 import NIOHTTPTypes
@@ -499,7 +498,7 @@ struct HTTPKeepAliveHandlerTests {
     @Test func requestConnectionCloseClosesEmbeddedChannelAfterResponseEnd() throws {
         let channel = EmbeddedChannel()
         try channel.connect(to: try .init(ipAddress: "127.0.0.1", port: 0)).wait()
-        try channel.pipeline.syncOperations.addHandler(HTTPKeepAliveHandler(closeFlag: NIOLockedValueBox(false)))
+        try channel.pipeline.syncOperations.addHandler(HTTPKeepAliveHandler())
 
         var request = HTTPRequest.makeRequest(method: .get, for: .plaintextHTTP1_1)
         request.headerFields[.connection] = "close"
@@ -617,7 +616,7 @@ struct HTTPKeepAliveHandlerTests {
     private func assertEmbeddedChannelClosesForConnectionFields(_ headerFields: HTTPFields) throws {
         let channel = EmbeddedChannel()
         try channel.connect(to: try .init(ipAddress: "127.0.0.1", port: 0)).wait()
-        try channel.pipeline.syncOperations.addHandler(HTTPKeepAliveHandler(closeFlag: NIOLockedValueBox(false)))
+        try channel.pipeline.syncOperations.addHandler(HTTPKeepAliveHandler())
 
         var requestHead = HTTPRequest.makeRequest(method: .get, for: .plaintextHTTP1_1)
         requestHead.headerFields.append(contentsOf: headerFields)
@@ -656,7 +655,7 @@ struct HTTPKeepAliveHandlerTests {
     @Test func channelClosesOnConnectionError() async throws {
         let channel = EmbeddedChannel()
         try await channel.connect(to: try .init(ipAddress: "127.0.0.1", port: 0)).get()
-        try channel.pipeline.syncOperations.addHandler(HTTPKeepAliveHandler(closeFlag: NIOLockedValueBox(false)))
+        try channel.pipeline.syncOperations.addHandler(HTTPKeepAliveHandler())
 
         // Simulate an incoming request and then a connection error.
         try channel.writeInbound(HTTPRequestPart.testHead(method: .get, for: .plaintextHTTP1_1))
