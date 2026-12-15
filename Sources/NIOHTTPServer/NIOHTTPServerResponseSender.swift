@@ -37,7 +37,7 @@ extension NIOHTTPServer {
         }
 
         #if UnstableHTTPDatagrams
-        private var datagramStreamFuture: EventLoopFuture<HTTP3UnreliableDatagramStream>?
+        private(set) var datagramStreamFuture: EventLoopFuture<HTTP3UnreliableDatagramStream>?
 
         /// Initializes a response sender that can also vend an unreliable datagram writer if the underlying transport
         /// supports unreliable datagrams.

@@ -15,6 +15,7 @@
 #if UnstableHTTPDatagrams
 
 import BasicContainers
+import HTTPTypes
 import Logging
 import NIOCore
 import NIOEmbedded
@@ -280,6 +281,59 @@ struct HTTP3DatagramTests {
         let datagram = try channel.readOutbound(as: HTTP3Datagram.self)
         #expect(datagram?.streamID == 4)
         #expect(datagram?.payload == ByteBuffer([2]))
+    }
+
+    @Test("Negotiated datagrams survive a CONNECT handoff", .timeLimit(.minutes(1)))
+    @available(anyAppleOS 27.0, *)
+    func switchedDatagrams() async throws {
+        var (server, client) = try TestHelpers.makeServerAndClientConfiguration(
+            for: .http3,
+            clientLogger: Self.clientLogger,
+            serverLogger: Self.serverLogger
+        )
+        let negotiated = server.eventLoopGroup.any().makePromise(of: Void.self)
+        client.addDatagramSettingsHandler(promise: negotiated)
+        try await TestHelpers.withHTTP3ClientServerConnectionAndRequestChannel(
+            clientConfiguration: client,
+            server: server,
+            serverHandler: HTTPServerClosureRequestHandler { _, _, reader, sender in
+                try await sender.switchProtocols(.init(status: .ok), reader: reader) { input, output in
+                    var input = input
+                    var output = output
+                    guard var unreliableInput = await input.takeDatagramReader(),
+                        var unreliableOutput = await output.takeDatagramWriter()
+                    else {
+                        Issue.record("Missing datagram capability")
+                        return
+                    }
+                    if let _ = await input.takeDatagramReader() { Issue.record("Claimed the reader twice") }
+                    if let _ = await output.takeDatagramWriter() { Issue.record("Claimed the writer twice") }
+                    let data = try #require(await TestHelpers.readDatagram(&unreliableInput))
+                    var bytes = UniqueArray<UInt8>(copying: data)
+                    try await unreliableOutput.write(buffer: &bytes)
+                    try await input.read { _, end in #expect(end != nil) }
+                }
+            }
+        ) { _, id, connection, stream in
+            try await connection.executeThenClose { inbound, outbound in
+                try await stream.executeThenClose { input, output in
+                    let request = HTTPRequest(method: .connect, scheme: nil, authority: "localhost:443", path: nil)
+                    try await output.write(.head(request))
+                    try await negotiated.futureResult.get()
+                    var response = input.makeAsyncIterator()
+                    let head = try await response.next()
+                    try #require(head == .head(.init(status: .ok)))
+                    try await outbound.write(HTTP3Datagram(streamID: id, payload: .testData))
+                    var datagrams = inbound.makeAsyncIterator()
+                    let reply = try await datagrams.next()
+                    #expect(reply?.streamID == id)
+                    #expect(reply?.payload == .testData)
+                    try await output.write(.end(nil))
+                    let end = try await response.next()
+                    #expect(end == .end(nil))
+                }
+            }
+        }
     }
 
     @Test("Read and write datagrams")

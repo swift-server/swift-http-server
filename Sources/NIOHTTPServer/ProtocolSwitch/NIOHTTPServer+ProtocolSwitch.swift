@@ -124,6 +124,18 @@ extension NIOHTTPServer {
         /// A reusable buffer handed to the body closure on each call to ``read(body:)``.
         private var buffer: UniqueArray<UInt8>
 
+        #if UnstableHTTPDatagrams
+        var datagrams: EventLoopFuture<HTTP3UnreliableDatagramStream>?
+
+        /// Claim the stream's negotiated datagram input once, if available.
+        public mutating func takeDatagramReader() async -> sending NIOHTTPServer.DatagramReader? {
+            guard self.control.canRead, let future = self.datagrams.take(),
+                let stream = try? await future.get(), self.control.canRead
+            else { return nil }
+            return NIOHTTPServer.DatagramReader(iterator: stream.inbound.makeAsyncIterator(), control: self.control)
+        }
+        #endif
+
         private var finished = false
         private let control: TunnelControl
 
@@ -188,6 +200,18 @@ extension NIOHTTPServer {
 
         /// Can be retained by a concurrent task to interrupt blocked I/O.
         public let control: TunnelControl
+
+        #if UnstableHTTPDatagrams
+        var datagrams: EventLoopFuture<HTTP3UnreliableDatagramStream>?
+
+        /// Claim the stream's negotiated datagram output once, if available.
+        public mutating func takeDatagramWriter() async -> sending NIOHTTPServer.DatagramWriter? {
+            guard self.control.canRead, let future = self.datagrams.take(),
+                let stream = try? await future.get(), self.control.canRead
+            else { return nil }
+            return NIOHTTPServer.DatagramWriter(unreliableStream: stream, control: self.control)
+        }
+        #endif
 
         init(writer: NIOAsyncChannelOutboundWriter<HTTPResponsePart>, control: TunnelControl) {
             self.control = control
@@ -265,6 +289,10 @@ extension NIOHTTPServer.ResponseSender {
         guard response.headerFields[.contentLength] == nil, response.headerFields[.transferEncoding] == nil,
             teardownTimeout > .zero
         else { throw ProtocolSwitchError.invalidHandshake }
+        #if UnstableHTTPDatagrams
+        let datagramInput = reader.datagramStreamFuture
+        let datagramOutput = self.datagramStreamFuture
+        #endif
         let iterator: NIOHTTPServer.Reader.Iterator
         switch context.kind {
         case .http1Upgrade:
@@ -319,10 +347,21 @@ extension NIOHTTPServer.ResponseSender {
         return try await withTaskCancellationHandler {
             try await withGracefulShutdownHandler {
                 do {
+                    #if UnstableHTTPDatagrams
+                    var input = NIOHTTPServer.UpgradedReader(
+                        iterator: transferred.swap(newValue: nil)!,
+                        control: control
+                    )
+                    var output = NIOHTTPServer.UpgradedWriter(writer: writer, control: control)
+                    input.datagrams = datagramInput
+                    output.datagrams = datagramOutput
+                    let result = try await body(input, output)
+                    #else
                     let result = try await body(
                         NIOHTTPServer.UpgradedReader(iterator: transferred.swap(newValue: nil)!, control: control),
                         NIOHTTPServer.UpgradedWriter(writer: writer, control: control)
                     )
+                    #endif
                     control.leaveScope()
                     // The implicit final write can itself be blocked by flow control.
                     control.limitLifetime(to: teardownTimeout, server: true)

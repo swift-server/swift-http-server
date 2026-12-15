@@ -72,7 +72,7 @@ extension NIOHTTPServer {
         #if UnstableHTTPDatagrams
         /// The unreliable datagram reader, present when the underlying transport is capable of reading/writing
         /// unreliable datagrams.
-        private var datagramStreamFuture: EventLoopFuture<HTTP3UnreliableDatagramStream>?
+        private(set) var datagramStreamFuture: EventLoopFuture<HTTP3UnreliableDatagramStream>?
 
         /// Initializes a new request body reader that can also vend an unreliable datagram reader if the underlying
         /// transport supports unreliable datagrams.
@@ -239,9 +239,9 @@ extension NIOHTTPServer.Reader {
     ///   because the server must send _and_ receive the `SETTINGS_H3_DATAGRAMS` setting with value 1 before sending or
     ///   receiving unreliable datagrams. See https://datatracker.ietf.org/doc/html/rfc9297#section-2.1.1-3.
     ///
-    /// - Important: This function can only be called once. Any successive calls will result in a runtime crash.
+    /// - Important: A subsequent call returns nil, including after a protocol switch.
     public mutating func takeDatagramReader() async -> sending NIOHTTPServer.DatagramReader? {
-        guard let streamFuture = self.datagramStreamFuture else {
+        guard let streamFuture = self.datagramStreamFuture.take() else {
             // The server did not advertise support for receiving datagrams.
             return nil
         }
