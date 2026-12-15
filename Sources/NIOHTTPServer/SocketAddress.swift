@@ -13,6 +13,7 @@
 //===----------------------------------------------------------------------===//
 
 import NIOCore
+public import SystemPackage
 
 @available(anyAppleOS 27.0, *)
 extension NIOHTTPServer {
@@ -57,6 +58,7 @@ extension NIOHTTPServer {
         enum Base: Hashable, Sendable {
             case ipv4(IPv4)
             case ipv6(IPv6)
+            case unixDomainSocket(path: FilePath)
         }
 
         let base: Base
@@ -90,23 +92,36 @@ extension NIOHTTPServer {
         }
 
         /// The ``SocketAddress``'s host.
-        public var host: String {
+        public var host: String? {
             switch self.base {
             case .ipv4(let ipv4):
                 return ipv4.host
             case .ipv6(let ipv6):
                 return ipv6.host
+            case .unixDomainSocket:
+                return nil
             }
         }
 
         /// The ``SocketAddress``'s port.
-        public var port: Int {
+        public var port: Int? {
             switch self.base {
             case .ipv4(let ipv4):
                 return ipv4.port
-
             case .ipv6(let ipv6):
                 return ipv6.port
+            case .unixDomainSocket:
+                return nil
+            }
+        }
+
+        /// The ``SocketAddress``'s unix domain socket path.
+        public var unixDomainSocketPath: FilePath? {
+            switch self.base {
+            case .ipv4, .ipv6:
+                return nil
+            case .unixDomainSocket(let path):
+                return path
             }
         }
     }
@@ -118,6 +133,9 @@ extension NIOCore.SocketAddress {
         switch bindTarget.backing {
         case .hostAndPort(let host, let port):
             self = try .makeAddressResolvingHost(host, port: port)
+
+        case .unixDomainSocket(let path):
+            self = try .init(unixDomainSocketPath: path.string)
         }
     }
 }

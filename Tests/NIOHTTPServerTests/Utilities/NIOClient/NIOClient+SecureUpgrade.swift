@@ -70,9 +70,7 @@ extension ClientBootstrap {
         tlsConfig: TLSConfiguration,
         additionalConnectionChannelInitializer: (@Sendable (any Channel) throws -> Void)? = nil
     ) async throws -> TestClientConnection {
-        let (connectionChannel, alpnResultFuture) = try await self.connect(
-            to: try .init(ipAddress: serverAddress.host, port: serverAddress.port)
-        ) { channel in
+        let (connectionChannel, alpnResultFuture) = try await self.connect(to: try .init(serverAddress)) { channel in
             channel.configureTestClientSSLPipeline(tlsConfig: tlsConfig).flatMap {
                 channel.configureTestSecureUpgradeClientPipeline(
                     additionalConnectionChannelInitializer: additionalConnectionChannelInitializer

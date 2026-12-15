@@ -12,7 +12,7 @@
 //
 //===----------------------------------------------------------------------===//
 
-#if HTTP3 && UnstableHTTPDatagrams
+#if UnstableHTTPDatagrams
 @available(anyAppleOS 27.0, *)
 extension NIOHTTPServerConfiguration.HTTP3 {
     public struct DatagramConfiguration: Sendable, Hashable {
@@ -54,4 +54,4 @@ extension NIOHTTPServerConfiguration.HTTP3 {
         }
     }
 }
-#endif  // HTTP3 && UnstableHTTPDatagrams
+#endif  // UnstableHTTPDatagrams

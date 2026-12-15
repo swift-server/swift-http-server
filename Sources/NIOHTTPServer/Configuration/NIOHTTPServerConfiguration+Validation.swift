@@ -20,42 +20,12 @@ import NIOQUIC
 
 @available(anyAppleOS 27.0, *)
 extension NIOHTTPServerConfiguration {
-    /// Validates the limits defined in `tcpConnectionLimits` and compatibility against `supportedHTTPVersions`.
+    /// Validates the compatibility of `connectionLimits` against `transportSecurity`.
     func validateConnectionLimits() throws {
-        let tcpConnectionLimits = self.tcpConnectionLimits
-        if tcpConnectionLimits.isEnabled {
-            guard self.supportedHTTPVersions.contains(.http1_1) || self.supportedHTTPVersions.contains(.http2) else {
-                throw NIOHTTPServerConfigurationError.tcpConnectionLimitsRequireHTTP1OrHTTP2
-            }
-        }
-
-        if let maxConnections = tcpConnectionLimits.maxConnections, maxConnections <= 0 {
-            throw NIOHTTPServerConfigurationError.invalidConnectionLimit(
-                name: "tcpConnectionLimits.maxConnections",
-                requirement: "greater than 0"
-            )
-        }
-
-        if let newConnectionsPerSecond = tcpConnectionLimits.newConnectionsPerSecond,
-            !(1...1_000_000_000).contains(newConnectionsPerSecond)
+        if self.connectionLimits?.tcp?.maxConcurrentTLSHandshakes != nil,
+            case .plaintext = self.transportSecurity.backing
         {
-            throw NIOHTTPServerConfigurationError.invalidConnectionLimit(
-                name: "tcpConnectionLimits.newConnectionsPerSecond",
-                requirement: "between 1 and 1,000,000,000"
-            )
-        }
-
-        if let maxConcurrentTLSHandshakes = tcpConnectionLimits.maxConcurrentTLSHandshakes {
-            guard maxConcurrentTLSHandshakes > 0 else {
-                throw NIOHTTPServerConfigurationError.invalidConnectionLimit(
-                    name: "tcpConnectionLimits.maxConcurrentTLSHandshakes",
-                    requirement: "greater than 0"
-                )
-            }
-
-            if case .plaintext = self.transportSecurity.backing {
-                throw NIOHTTPServerConfigurationError.tlsHandshakeLimitRequiresTLS
-            }
+            throw NIOHTTPServerConfigurationError.tlsHandshakeLimitRequiresTLS
         }
     }
 
@@ -80,6 +50,29 @@ extension NIOHTTPServerConfiguration {
     mutating func preconditionValidTransportConfiguration() {
         do {
             try self.validateTransportConfiguration()
+        } catch {
+            preconditionFailure("\(error)")
+        }
+    }
+
+    /// Validates that every bind target can be served over the supported HTTP versions.
+    ///
+    /// HTTP/3 runs over QUIC/UDP, so it cannot be served over a unix domain socket.
+    func validateBindTargets() throws {
+        #if HTTP3
+        guard self.supportedHTTPVersions.http3ConfigIfSupported != nil else { return }
+
+        for bindTarget in self.bindTargets {
+            if case .unixDomainSocket = bindTarget.backing {
+                throw NIOHTTPServerConfigurationError.unixDomainSocketNotSupportedOverHTTP3
+            }
+        }
+        #endif
+    }
+
+    func preconditionValidBindTargets() {
+        do {
+            try self.validateBindTargets()
         } catch {
             preconditionFailure("\(error)")
         }

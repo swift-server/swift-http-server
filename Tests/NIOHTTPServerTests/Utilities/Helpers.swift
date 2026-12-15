@@ -334,7 +334,7 @@ struct TestHelpers {
         }
     }
 
-    #if HTTP3 && UnstableHTTPDatagrams
+    #if UnstableHTTPDatagrams
     static func withHTTP3ClientServerConnectionAndRequestChannel(
         clientConfiguration: TestClientConnection.Configuration,
         server: NIOHTTPServer,
@@ -361,7 +361,7 @@ struct TestHelpers {
             }
         }
     }
-    #endif  // HTTP3 && UnstableHTTPDatagrams
+    #endif  // UnstableHTTPDatagrams
 
     /// Reads from `responseIterator` and asserts each part matches the expected head, body, and trailers in order.
     static func validateResponse(
@@ -433,15 +433,18 @@ struct TestHelpers {
 
 @available(anyAppleOS 27.0, *)
 extension TestHelpers {
+    /// Returns `count` bind targets on an ephemeral loopback port each.
+    static func makeLoopbackBindTargets(count: Int) -> [NIOHTTPServerConfiguration.BindTarget] {
+        (0..<count).map { _ in .hostAndPort(host: "127.0.0.1", port: 0) }
+    }
+
+    /// - Parameter bindTargets: The bind targets to serve on; their number determines the number of listeners.
+    ///   Defaults to a single ephemeral loopback port.
     static func makeTLSServerConfiguration(
         supportedHTTPVersions: Set<NIOHTTPServerConfiguration.HTTPVersion> = [.http1_1, .http2],
-        concurrentListeners: Int = 1
+        bindTargets: [NIOHTTPServerConfiguration.BindTarget] = TestHelpers.makeLoopbackBindTargets(count: 1)
     ) throws -> (NIOHTTPServerConfiguration, String) {
         let (leafPath, caPath, privateKeyPath) = try TestCA.makeSelfSignedChainWithSAN().writeToDisk()
-
-        let bindTargets = (0..<concurrentListeners).map { _ in
-            NIOHTTPServerConfiguration.BindTarget.hostAndPort(host: "127.0.0.1", port: 0)
-        }
 
         let configuration = try NIOHTTPServerConfiguration(
             bindTargets: bindTargets,
@@ -454,17 +457,15 @@ extension TestHelpers {
         return (configuration, caPath)
     }
 
+    /// - Parameter bindTargets: The bind targets to serve on; their number determines the number of listeners.
+    ///   Defaults to a single ephemeral loopback port.
     static func makeServerAndClientConfiguration(
         for version: NIOHTTPServer.HTTPVersion,
         clientLogger: Logger,
         serverLogger: Logger,
-        concurrentListeners: Int = 1,
+        bindTargets: [NIOHTTPServerConfiguration.BindTarget] = TestHelpers.makeLoopbackBindTargets(count: 1),
         serverConfigurationOverride: ((inout NIOHTTPServerConfiguration) -> Void)? = nil
     ) throws -> (NIOHTTPServer, TestClientConnection.Configuration) {
-        let bindTargets = (0..<concurrentListeners).map { _ in
-            NIOHTTPServerConfiguration.BindTarget.hostAndPort(host: "127.0.0.1", port: 0)
-        }
-
         var serverConfiguration: NIOHTTPServerConfiguration
         let trustRootsPEMPath: String?
 
@@ -480,7 +481,7 @@ extension TestHelpers {
         } else {
             (serverConfiguration, trustRootsPEMPath) = try self.makeTLSServerConfiguration(
                 supportedHTTPVersions: [.init(version)],
-                concurrentListeners: concurrentListeners
+                bindTargets: bindTargets
             )
             serverConfigurationOverride?(&serverConfiguration)
         }
@@ -515,14 +516,10 @@ extension TestHelpers {
         let clientChain = try TestCA.makeSelfSignedChain()
         let (serverLeafPath, serverCAPath, serverKeyPath) = try serverChain.writeToDisk()
 
-        let bindTargets = (0..<concurrentListeners).map { _ in
-            NIOHTTPServerConfiguration.BindTarget.hostAndPort(host: "127.0.0.1", port: 0)
-        }
-
         let server = NIOHTTPServer(
             logger: serverLogger,
             configuration: try .init(
-                bindTargets: bindTargets,
+                bindTargets: Self.makeLoopbackBindTargets(count: concurrentListeners),
                 supportedHTTPVersions: [.init(version)],
                 transportSecurity: .mTLS(
                     credentials: .x509(.pemFile(certificateChainPath: serverLeafPath, privateKeyPath: serverKeyPath)),
@@ -541,7 +538,7 @@ extension TestHelpers {
         return (server, clientConfiguration)
     }
 
-    #if HTTP3 && UnstableHTTPDatagrams
+    #if UnstableHTTPDatagrams
     /// Reads the next datagram from `reader`, returning its bytes, or `nil` if the datagram stream has ended.
     static func readDatagram(_ reader: inout NIOHTTPServer.DatagramReader) async throws -> [UInt8]? {
         var bytes: [UInt8] = []
@@ -558,7 +555,23 @@ extension TestHelpers {
 
         return hasEnded ? nil : bytes
     }
-    #endif  // HTTP3 && UnstableHTTPDatagrams
+    #endif  // UnstableHTTPDatagrams
+}
+
+@available(anyAppleOS 27.0, *)
+extension NIOCore.SocketAddress {
+    /// Converts a server-reported ``NIOHTTPServer/SocketAddress`` into the `NIOCore.SocketAddress` a test client
+    /// connects to. Hosts are already resolved IP literals, so no DNS lookup happens here.
+    init(_ address: NIOHTTPServer.SocketAddress) throws {
+        switch address.base {
+        case .ipv4(let ipv4):
+            self = try .init(ipAddress: ipv4.host, port: ipv4.port)
+        case .ipv6(let ipv6):
+            self = try .init(ipAddress: ipv6.host, port: ipv6.port)
+        case .unixDomainSocket(let path):
+            self = try .init(unixDomainSocketPath: path.string)
+        }
+    }
 }
 
 @available(anyAppleOS 27.0, *)

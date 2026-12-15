@@ -33,7 +33,8 @@ let serverConfiguration = try NIOHTTPServerConfiguration(config: config)
 its respective key prefix.
 
 > Important: Exactly one of `bindTarget` (singular, for a single address) or `bindTargets` (plural, for multiple
-> addresses) must be provided. Providing both results in an error.
+> addresses) must be provided. Providing both results in an error. Unix domain sockets are configured through
+> `bindTarget.socketPath` or `bindTargets.socketPaths`, and are not supported over HTTP/3.
 
 > Important: HTTP/2 and HTTP/3 cannot be served over plaintext. If `"http2"` or `"http3"` is included in
 > `http.versions`, the transport security must be set to `"tls"` or `"mTLS"`. Additionally, HTTP/3 requires PEM file
@@ -42,10 +43,12 @@ its respective key prefix.
 
 | Prefix                                           | Configuration Key                         | Type                | Required/Optional                                                                                                             | Default        |
 |--------------------------------------------------|-------------------------------------------|---------------------|-------------------------------------------------------------------------------------------------------------------------------|----------------|
-| `bindTarget`                                     | `host`                                    | `string`            | Required when binding to a single address (mutually exclusive with `bindTargets`)                                             | -              |
-|                                                  | `port`                                    | `int`               | Required when binding to a single address (mutually exclusive with `bindTargets`)                                             | -              |
-| `bindTargets`                                    | `hosts`                                   | `string array`      | Required when binding to multiple addresses (mutually exclusive with `bindTarget`); must match length of `ports`              | -              |
-|                                                  | `ports`                                   | `int array`         | Required when binding to multiple addresses (mutually exclusive with `bindTarget`); must match length of `hosts`              | -              |
+| `bindTarget`                                     | `host`                                    | `string`            | Required when binding to a single host and port (mutually exclusive with `bindTargets` and `socketPath`)                      | -              |
+|                                                  | `port`                                    | `int`               | Required when binding to a single host and port (mutually exclusive with `bindTargets` and `socketPath`)                      | -              |
+|                                                  | `socketPath`                              | `string`            | Required when binding to a unix domain socket (mutually exclusive with `host`/`port` and `bindTargets`)                       | -              |
+| `bindTargets`                                    | `hosts`                                   | `string array`      | Optional when binding to multiple addresses (mutually exclusive with `bindTarget`); must match length of `ports`              | -              |
+|                                                  | `ports`                                   | `int array`         | Optional when binding to multiple addresses (mutually exclusive with `bindTarget`); must match length of `hosts`              | -              |
+|                                                  | `socketPaths`                             | `string array`      | Optional when binding to multiple addresses (mutually exclusive with `bindTarget`); bound after `hosts`/`ports`               | -              |
 | `http`                                           | `versions`                                | `string array`      | Required (permitted values: `"http1_1"`, `"http2"`, `"http3"`)                                                                | -              |
 | `http.http2`                                     | `maxFrameSize`                            | `int` (bytes)       | Optional                                                                                                                      | 2^14           |
 |                                                  | `targetWindowSize`                        | `int` (bytes)       | Optional                                                                                                                      | 2^16-1         |
@@ -91,9 +94,12 @@ its respective key prefix.
 |                                                  | `certificateVerificationMode`             | `string`            | Required for `"mTLS"`, permitted values: `"optionalVerification"`, `"noHostnameVerification"`                                 | -              |
 | `backpressureStrategy`                           | `lowWatermark`                            | `int`               | Optional                                                                                                                      | 2              |
 |                                                  | `highWatermark`                           | `int`               | Optional                                                                                                                      | 10             |
-| `tcpConnectionLimits`                            | `maxConnections`                          | `int`               | Optional                                                                                                                      | nil            |
-|                                                  | `newConnectionsPerSecond`                 | `int`               | Optional                                                                                                                      | nil            |
-|                                                  | `maxConcurrentTLSHandshakes`              | `int`               | Optional                                                                                                                      | nil            |
+| `connectionLimits.tcp`                           | `maxConnections`                          | `int`               | Optional (set to `0` to disable)                                                                                              | 100000         |
+|                                                  | `newConnectionsPerSecond`                 | `int`               | Optional (between 0 and 1,000,000,000; set to `0` to disable)                                                                 | 10000          |
+|                                                  | `maxConcurrentTLSHandshakes`              | `int`               | Optional (set to `0` to disable; other values only valid with `"tls"` or `"mTLS"`)                                            | nil            |
+| `connectionLimits.quic`                          | `maxConnections`                          | `int`               | Optional (set to `0` to disable)                                                                                              | 10000          |
+|                                                  | `newConnectionsPerSecond`                 | `int`               | Optional (between 0 and 1,000,000,000; set to `0` to disable)                                                                 | 1000           |
+|                                                  | `maxConcurrentTLSHandshakes`              | `int`               | Optional (set to `0` to disable)                                                                                              | nil            |
 | `connectionTimeouts`                             | `idle`                                    | `int`               | Optional                                                                                                                      | nil            |
 |                                                  | `readHeader`                              | `int`               | Optional                                                                                                                      | nil            |
 |                                                  | `readBody`                                | `int`               | Optional                                                                                                                      | nil            |
@@ -122,6 +128,52 @@ additional fields:
 - `"customCertificateVerificationCallback"`: The custom verification callback must be provided when calling
   ``NIOHTTPServerConfiguration/init(config:customCertificateVerificationCallback:)``.
 
+#### Connection limits
+
+Limits for TCP and QUIC connections are defined under separate keys, namely `connectionLimits.tcp` and
+`connectionLimits.quic`:
+
+- `connectionLimits.tcp` applies over **all threads together**. Each bind target has exactly one TCP listener. Its
+  connections may be served by several event loop threads, but they all count towards the same limits. For example, if
+  `maxConnections` is set to 10,000, it allows at most 10,000 open connections per bind target, in total across all
+  threads.
+- `connectionLimits.quic` applies **separately on each thread**. Each UDP socket serving HTTP/3 is bound to its own
+  event loop thread and enforces the limits on its own connections only. Therefore, a bind target served by *N* UDP
+  sockets admits up to *N* times each limit. Note that each bind target is served by a single UDP socket by default, but
+  multiple sockets can be bound (per bind target) if a datagram socket group factory is set.
+
+For TCP, when a limit is reached, the listener socket stops accepting new connections (or, for
+`maxConcurrentTLSHandshakes`, closes them as soon as they are accepted). For QUIC, new connection attempts are dropped
+when a limit is reached.
+
+By default, each TCP listener is limited to 100,000 open connections and 10,000 new connections per second, and QUIC
+connections are limited to 10,000 open connections and 1,000 new connections per second on each thread. Limits for the
+maximum number of concurrent TLS handshakes are disabled by default.
+
+If an entry for a limit is omitted, the default value is used. Each limit can be disabled individually by setting it to
+`0`, and setting every limit to `0` imposes no limits at all. For example:
+
+```json
+{
+    "http": {
+        "versions": ["http2", "http3"]
+    },
+    "connectionLimits": {
+        "tcp": {
+            "maxConnections": 20000,            // Per bind target, across all threads together.
+            "maxConcurrentTLSHandshakes": 500
+        },
+        "quic": {
+            "maxConnections": 2500,             // Per bind target, on each thread serving HTTP/3.
+            "newConnectionsPerSecond": 0        // Disabled.
+        }
+    }
+}
+```
+
+Note that `connectionLimits.tcp` is not used when `http.versions` contains neither `"http1_1"` nor `"http2"`. Similarly,
+`connectionLimits.quic` is not used when `http.versions` doesn't contain `"http3"`.
+
 #### Traits
 
 Some configurations require the package to be built with certain traits enabled:
@@ -143,10 +195,10 @@ key were omitted.
     "http": {
         "versions": ["http1_1", "http2"],
         "http2": {
-            "maxFrameSize": 16384,          // default: 2^14 (16384)
-            "targetWindowSize": 65535,      // default: 2^16 - 1 (65535)
-            "maxConcurrentStreams": 100,    // default: 100
-            "enableConnectProtocol": false  // default: false
+            "maxFrameSize": 16384,              // default: 2^14 (16384)
+            "targetWindowSize": 65535,          // default: 2^16 - 1 (65535)
+            "maxConcurrentStreams": 100,        // default: 100
+            "enableConnectProtocol": false      // default: false
         }
     },
     "transportSecurity": {
@@ -159,24 +211,28 @@ key were omitted.
         "certificateVerificationMode": "noHostnameVerification"
     },
     "backpressureStrategy": {
-        "lowWatermark": 2,                  // default: 2
-        "highWatermark": 10                 // default: 10
+        "lowWatermark": 2,                      // default: 2
+        "highWatermark": 10                     // default: 10
     },
-    "tcpConnectionLimits": {
-        "maxConnections": 1000,             // default: nil (unlimited)
-        "newConnectionsPerSecond": 500      // default: nil (unlimited)
-        "maxConcurrentTLSHandshakes": 100   // default: nil (unlimited)
+    "connectionLimits": {
+        "tcp": {
+            "maxConnections": 1000,             // default: 100000
+            "newConnectionsPerSecond": 500,     // default: 10000
+            "maxConcurrentTLSHandshakes": 100   // default: nil (unlimited)
+        }
     },
     "connectionTimeouts": {
-        "idle": 60,                         // default: nil (no timeout)
-        "readHeader": 30,                   // default: nil (no timeout)
-        "readBody": 60                      // default: nil (no timeout)
+        "idle": 60,                             // default: nil (no timeout)
+        "readHeader": 30,                       // default: nil (no timeout)
+        "readBody": 60                          // default: nil (no timeout)
     },
     "gracefulShutdown": {
-        "maximumDuration": 30               // default: nil (no time limit)
+        "maximumDuration": 30                   // default: nil (no time limit)
     }
 }
 ```
+
+### Bind Target(s)
 
 To bind to multiple addresses, replace `bindTarget` with `bindTargets`, providing parallel `hosts` and `ports` arrays
 of the same length:
@@ -187,7 +243,32 @@ of the same length:
         "hosts": ["0.0.0.0", "::"],
         "ports": [443, 443]
     },
-    // ...rest of the configuration
+    // ...
+}
+```
+
+To bind to a unix domain socket, give `bindTarget` a `socketPath` instead of a `host` and `port`:
+
+```json
+{
+    "bindTarget": {
+        "socketPath": "/run/server.sock"
+    },
+    // ...
+}
+```
+
+With `bindTargets`, unix domain sockets go in a `socketPaths` array. It can be combined with `hosts` and `ports`, or
+used on its own; the socket paths are bound after the host and port pairs:
+
+```json
+{
+    "bindTargets": {
+        "hosts": ["0.0.0.0"],
+        "ports": [443],
+        "socketPaths": ["/run/server.sock"]
+    },
+    // ...
 }
 ```
 

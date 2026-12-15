@@ -362,7 +362,7 @@ public struct NIOHTTPServer: HTTPServer {
         return true
     }
 
-    #if HTTP3 && UnstableHTTPDatagrams
+    #if UnstableHTTPDatagrams
     func invokeDatagramsEnabledHandler<Handler: HTTPServerRequestHandler>(
         request: HTTPRequest,
         requestContext: RequestContext,
@@ -394,7 +394,7 @@ public struct NIOHTTPServer: HTTPServer {
             handler: handler
         )
     }
-    #endif  // HTTP3 && UnstableHTTPDatagrams
+    #endif  // UnstableHTTPDatagrams
 
     /// Invokes the request handler for an HTTP/2 or HTTP/3 stream.
     func invokeHandler<Handler: HTTPServerRequestHandler>(
@@ -614,7 +614,7 @@ extension ServerBootstrap {
     static func makeTCPBootstrap(
         listeningSocketGroup: any EventLoopGroup,
         acceptedConnectionsGroup: any EventLoopGroup,
-        connectionLimits: NIOHTTPServerConfiguration.TCPConnectionLimits,
+        connectionLimits: NIOHTTPServerConfiguration.TCPConnectionLimits?,
         logger: Logger
     ) -> (ServerBootstrap, ServerQuiescingHelper) {
         let serverQuiescingHelper = ServerQuiescingHelper(group: listeningSocketGroup)
@@ -627,7 +627,7 @@ extension ServerBootstrap {
                         serverQuiescingHelper.makeServerChannelHandler(channel: channel)
                     )
 
-                    if connectionLimits.isEnabled {
+                    if let connectionLimits, connectionLimits.isEnabled {
                         try channel.pipeline.syncOperations.addHandler(
                             ConnectionLimitHandler(
                                 maxConnections: connectionLimits.maxConnections,
@@ -661,6 +661,8 @@ extension NIOHTTPServer {
     ///
     /// - Note: The bind address is yielded to the provided `addressContinuation` immediately after the TCP socket has
     ///   been bound.
+    /// - Note: For a unix domain socket address, closing the socket also removes the socket file: `ServerSocket`
+    ///   cleans the path up on close, so the path is free for the next bind without this server unlinking it.
     func withTCPChannel<Child: Sendable>(
         address: NIOCore.SocketAddress,
         addressContinuation: AsyncThrowingStream<NIOCore.SocketAddress, any Error>.Continuation,
@@ -672,7 +674,7 @@ extension NIOHTTPServer {
         let (bootstrap, serverQuiescingHelper) = ServerBootstrap.makeTCPBootstrap(
             listeningSocketGroup: listeningSocketGroup,
             acceptedConnectionsGroup: acceptedConnectionsGroup,
-            connectionLimits: self.configuration.tcpConnectionLimits,
+            connectionLimits: self.configuration.connectionLimits?.tcp,
             logger: self.logger
         )
 
