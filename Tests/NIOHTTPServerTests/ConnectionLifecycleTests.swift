@@ -584,7 +584,7 @@ struct ConnectionLifecycleTests {
     /// channel once response `.end` is written. Server-side timeouts are
     /// disabled on this server, so the ONLY thing that can close the channel
     /// is the close signal itself. If the signal were ignored once the head is
-    /// on the wire, this test would hang and hit the 1-minute time limit.
+    /// on the wire, the connection would never close and this test would hit the 1-minute time limit.
     @available(anyAppleOS 27.0, *)
     @Test("triggerGracefulShutdown() mid-response after body drained (HTTP/1.1)", .timeLimit(.minutes(1)))
     func testTriggerGracefulShutdownMidResponseAfterDrain() async throws {
