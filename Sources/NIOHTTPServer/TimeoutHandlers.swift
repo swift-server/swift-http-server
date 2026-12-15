@@ -12,6 +12,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+import HTTPTypes
 import NIOCore
 import NIOHTTPTypes
 
@@ -106,6 +107,8 @@ final class RequestTimeoutHandler: ChannelDuplexHandler, RemovableChannelHandler
 
     private let expectMultipleRequests: Bool
 
+    /// A stream CONNECT is subject to the body timeout until accepted.
+    private var pendingConnect = false
     /// Whether the `.end` of the current request has been received.
     private var requestEnded = false
     /// Whether the `.end` of the current response has been written.
@@ -141,11 +144,12 @@ final class RequestTimeoutHandler: ChannelDuplexHandler, RemovableChannelHandler
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
         let part = self.unwrapInboundIn(data)
         switch part {
-        case .head:
+        case .head(let request):
             self.scheduledTimeout?.cancel()
             self.scheduledTimeout = nil
             self.requestEnded = false
             self.responseEnded = false
+            self.pendingConnect = !self.expectMultipleRequests && request.method == .connect
             if let readBodyTimeout {
                 self.scheduleTimeout(readBodyTimeout, context: context)
             }
@@ -161,6 +165,15 @@ final class RequestTimeoutHandler: ChannelDuplexHandler, RemovableChannelHandler
     }
 
     func write(context: ChannelHandlerContext, data: NIOAny, promise: EventLoopPromise<Void>?) {
+        // The request direction remains open to carry tunnel data only after acceptance.
+        // This also covers applications using the ordinary response writer for CONNECT.
+        if self.pendingConnect, case .head(let response) = self.unwrapOutboundIn(data),
+            response.status.kind == .successful
+        {
+            self.pendingConnect = false
+            self.scheduledTimeout?.cancel()
+            self.scheduledTimeout = nil
+        }
         context.write(data, promise: promise)
         if case .end = self.unwrapOutboundIn(data) {
             self.responseEnded = true

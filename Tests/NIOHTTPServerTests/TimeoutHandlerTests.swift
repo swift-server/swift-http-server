@@ -522,3 +522,29 @@ struct RequestTimeoutHandlerTests {
         #expect(!channel.isActive)
     }
 }
+
+extension RequestTimeoutHandlerTests {
+    @Test("Only an accepted stream CONNECT cancels readBody")
+    func connectTimeout() throws {
+        for multiple in [false, true] {
+            for status: HTTPResponse.Status? in [nil, .earlyHints, .forbidden, .ok] {
+                let channel = EmbeddedChannel()
+                try channel.pipeline.syncOperations.addHandler(
+                    RequestTimeoutHandler(
+                        readHeaderTimeout: nil,
+                        readBodyTimeout: .seconds(1),
+                        expectMultipleRequests: multiple
+                    )
+                )
+                try channel.connect(to: .init(ipAddress: "127.0.0.1", port: 8080)).wait()
+                let request = HTTPRequest(method: .connect, scheme: nil, authority: "localhost:443", path: nil)
+                try channel.writeInbound(HTTPRequestPart.head(request))
+                if let status {
+                    try channel.writeOutbound(HTTPResponsePart.head(.init(status: status)))
+                }
+                channel.embeddedEventLoop.advanceTime(by: .seconds(2))
+                #expect(channel.isActive == (!multiple && status == .ok))
+            }
+        }
+    }
+}
