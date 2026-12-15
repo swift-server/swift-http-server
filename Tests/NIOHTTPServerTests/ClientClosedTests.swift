@@ -55,11 +55,13 @@ struct ClientClosedTests {
         let observationWindow: Duration
         switch httpVersion {
         case .plaintextHTTP1_1, .http1_1:
-            #if canImport(Darwin)
-            // The one case the server cannot see; see this test's note.
+            #if canImport(Darwin) && !os(macOS)
+            // Early TCP EOF delivery is still unavailable on other Darwin platforms.
             expectCancellation = false
             observationWindow = Self.observationWindow
             #else
+            // SwiftNIO 2.105.2 added early EOF notifications for TCP on macOS 27.
+            // The test already requires macOS 27. TLS can take longer to close.
             expectCancellation = true
             observationWindow =
                 httpVersion == .http1_1 ? Self.tlsShutdownWindow : Self.observationWindow
