@@ -120,7 +120,7 @@ extension NIOHTTPServer.ResponseSender {
         _ body: (NIOHTTPServer.WebSocketInbound, NIOHTTPServer.WebSocketOutbound) async throws -> Result
     ) async throws -> Result {
         try await self.acceptWebSocketUpgrade(
-            response: upgrade.response(subprotocol: subprotocol),
+            response: upgrade.response(subprotocol: subprotocol, configuration: configuration),
             reader: reader,
             configuration: configuration,
             body
@@ -148,13 +148,13 @@ extension NIOHTTPServer.ResponseSender {
         guard let context = self.protocolSwitchRequest,
             let offer = NIOHTTPServer.WebSocketUpgradeRequest(context.request, httpVersion: context.version),
             configuration.maxMessageSize >= 0, configuration.maxOutboundBufferSize >= 127,
-            configuration.closeTimeout > .zero,
-            response.headerFields[.secWebSocketExtensions] == nil
+            configuration.closeTimeout > .zero
         else { throw ProtocolSwitchError.invalidHandshake }
         let selected = response.headerFields[.secWebSocketProtocol]
         if let selected, !offer.subprotocols.contains(selected) { throw ProtocolSwitchError.invalidHandshake }
-        let expected = offer.response(subprotocol: selected)
+        let expected = offer.response(subprotocol: selected, configuration: configuration)
         guard expected.status == response.status,
+            expected.headerFields[.secWebSocketExtensions] == response.headerFields[.secWebSocketExtensions],
             expected.headerFields[.secWebSocketAccept] == response.headerFields[.secWebSocketAccept],
             expected.headerFields[.upgrade] == response.headerFields[.upgrade]?.lowercased()
         else { throw ProtocolSwitchError.invalidHandshake }
@@ -167,7 +167,8 @@ extension NIOHTTPServer.ResponseSender {
             let connection = NIOHTTPServer.WebSocketConnection(
                 reader: upgradedReader,
                 writer: upgradedWriter,
-                configuration: configuration
+                configuration: configuration,
+                deflateOffer: offer.deflateOffer
             )
             // A route error can be reported after a clean 1011 exchange without resetting the stream.
             do { return .success(try await connection.run(body)) } catch { return .failure(error) }

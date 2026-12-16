@@ -28,7 +28,7 @@ extension NIOHTTPServer {
             var decoder: WebSocketFrameDecoder
 
             /// The message being reassembled from fragments, if one has been started.
-            var fragments: (isText: Bool, bytes: [UInt8])?
+            var fragments: (isText: Bool, compressed: Bool, bytes: [UInt8])?
 
             /// A spare buffer, swapped with the reader's on every read so that neither side allocates per read.
             var spare = UniqueArray<UInt8>()
@@ -51,6 +51,7 @@ extension NIOHTTPServer {
         }
 
         private let configuration: WebSocketConfiguration
+        private let serverWindow: Int?
         private let control: TunnelControl
         private let reader: Mutex<ReadSide?>
         private let writer: Mutex<UpgradedWriter?>
@@ -67,14 +68,20 @@ extension NIOHTTPServer {
         init(
             reader: consuming sending UpgradedReader,
             writer: consuming sending UpgradedWriter,
-            configuration: WebSocketConfiguration
+            configuration: WebSocketConfiguration,
+            deflateOffer: WebSocketDeflateOffer?
         ) {
             self.configuration = configuration
+            let window = configuration.perMessageDeflate == nil ? nil : deflateOffer.map { $0.serverWindow ?? 15 }
+            self.serverWindow = window
             self.control = writer.control
             self.reader = Mutex(
                 ReadSide(
                     reader: reader,
-                    decoder: WebSocketFrameDecoder(maxPayloadSize: configuration.maxMessageSize)
+                    decoder: WebSocketFrameDecoder(
+                        maxPayloadSize: configuration.maxMessageSize,
+                        allowCompression: window != nil
+                    )
                 )
             )
             self.writer = Mutex(writer)
@@ -243,6 +250,15 @@ extension NIOHTTPServer {
             guard count <= self.configuration.maxOutboundBufferSize - headerSize else {
                 throw WebSocketError.bufferFull
             }
+            if let serverWindow, let codec = self.configuration.perMessageDeflate {
+                let encoded = try codec.compress(Array(payload), serverWindow)
+                let header = WebSocketFrameEncoder.headerSize(for: encoded.count)
+                if encoded.count <= self.configuration.maxOutboundBufferSize - header {
+                    try await self.write(WebSocketFrameEncoder.frame(opcode, payload: encoded, compressed: true))
+                    return
+                }
+                // Incompressible data at the limit can still fit in an uncompressed message.
+            }
             try await self.write(WebSocketFrameEncoder.frame(opcode, payload: payload))
         }
 
@@ -314,7 +330,7 @@ extension NIOHTTPServer {
 
                 case .text, .binary, .continuation:
                     do {
-                        if let message = try side.assemble(frame, maxMessageSize: self.configuration.maxMessageSize) {
+                        if let message = try side.assemble(frame, configuration: self.configuration) {
                             return message
                         }
                     } catch {
@@ -380,9 +396,11 @@ extension NIOHTTPServer.WebSocketConnection.ReadSide {
     /// - Returns: The message, if `frame` completed one.
     fileprivate mutating func assemble(
         _ frame: WebSocketFrame,
-        maxMessageSize: Int
+        configuration: NIOHTTPServer.WebSocketConfiguration
     ) throws(NIOHTTPServer.WebSocketError) -> NIOHTTPServer.WebSocketMessage? {
         let isText: Bool
+        let compressed: Bool
+        let maxMessageSize = configuration.maxMessageSize
         var bytes: [UInt8]
 
         switch frame.opcode {
@@ -390,12 +408,14 @@ extension NIOHTTPServer.WebSocketConnection.ReadSide {
             // A new message cannot start while another is still missing its last fragment.
             guard self.fragments == nil else { throw .protocolViolation }
             isText = frame.opcode == .text
+            compressed = frame.compressed
             bytes = frame.payload
 
         case .continuation:
             guard let fragments = self.fragments.take() else { throw .protocolViolation }
             guard frame.payload.count <= maxMessageSize - fragments.bytes.count else { throw .messageTooBig }
             isText = fragments.isText
+            compressed = fragments.compressed
             bytes = fragments.bytes
             bytes.append(contentsOf: frame.payload)
 
@@ -404,10 +424,21 @@ extension NIOHTTPServer.WebSocketConnection.ReadSide {
         }
 
         guard frame.isFinal else {
-            self.fragments = (isText, bytes)
+            self.fragments = (isText, compressed, bytes)
             return nil
         }
 
+        if compressed {
+            guard let codec = configuration.perMessageDeflate else { throw .protocolViolation }
+            do {
+                bytes = try codec.decompress(bytes, maxMessageSize)
+            } catch let error as NIOHTTPServer.WebSocketError where error == .messageTooBig {
+                throw .messageTooBig
+            } catch {
+                throw .protocolViolation
+            }
+            guard bytes.count <= maxMessageSize else { throw .messageTooBig }
+        }
         guard isText else {
             return .binary(bytes)
         }

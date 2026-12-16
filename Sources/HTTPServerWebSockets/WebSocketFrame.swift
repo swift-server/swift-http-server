@@ -30,6 +30,7 @@ enum WebSocketOpcode: UInt8, Sendable {
 /// One WebSocket frame as it came off the wire, with its payload already unmasked.
 struct WebSocketFrame: Sendable {
     var isFinal: Bool
+    var compressed: Bool
     var opcode: WebSocketOpcode
     var payload: [UInt8]
 }
@@ -55,8 +56,11 @@ struct WebSocketFrameDecoder: Sendable {
     /// The largest payload a single frame may carry.
     private let maxPayloadSize: Int
 
-    init(maxPayloadSize: Int) {
+    private let allowCompression: Bool
+
+    init(maxPayloadSize: Int, allowCompression: Bool = false) {
         self.maxPayloadSize = maxPayloadSize
+        self.allowCompression = allowCompression
     }
 
     /// Adds bytes read from the peer.
@@ -83,8 +87,11 @@ struct WebSocketFrameDecoder: Sendable {
         let first = self.buffer[self.readIndex]
         let second = self.buffer[self.readIndex + 1]
 
-        // No extension is ever negotiated, so the three reserved bits have no meaning and must be clear.
-        guard first & 0x70 == 0, let opcode = WebSocketOpcode(rawValue: first & 0x0F) else {
+        // RFC 7692 reserves RSV1 only on the first frame of a compressed data message.
+        let compressed = first & 0x40 != 0
+        guard first & 0x30 == 0, let opcode = WebSocketOpcode(rawValue: first & 0x0F),
+            !compressed || (self.allowCompression && (opcode == .text || opcode == .binary))
+        else {
             throw .protocolError
         }
         let isFinal = first & 0x80 != 0
@@ -148,7 +155,7 @@ struct WebSocketFrameDecoder: Sendable {
         }
 
         self.readIndex = payloadStart + length
-        return WebSocketFrame(isFinal: isFinal, opcode: opcode, payload: payload)
+        return WebSocketFrame(isFinal: isFinal, compressed: compressed, opcode: opcode, payload: payload)
     }
 }
 
@@ -160,13 +167,13 @@ enum WebSocketFrameEncoder {
         return 10
     }
 
-    static func frame(_ opcode: WebSocketOpcode, payload: some Collection<UInt8>) -> [UInt8] {
+    static func frame(_ opcode: WebSocketOpcode, payload: some Collection<UInt8>, compressed: Bool = false) -> [UInt8] {
         let length = payload.count
         let headerSize = self.headerSize(for: length)
         var bytes = [UInt8]()
         bytes.reserveCapacity(length + headerSize)
 
-        bytes.append(0x80 | opcode.rawValue)
+        bytes.append((compressed ? 0xC0 : 0x80) | opcode.rawValue)
         if headerSize == 2 {
             bytes.append(UInt8(length))
         } else if headerSize == 4 {

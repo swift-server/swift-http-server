@@ -31,6 +31,38 @@ import NIOHTTP3
 @Suite
 struct WebSocketConnectTests {
     @available(anyAppleOS 27.0, *)
+    @Test("Extended CONNECT negotiates only compatible permessage-deflate offers")
+    func deflateOffers() throws {
+        var configuration = NIOHTTPServer.WebSocketConfiguration()
+        configuration.perMessageDeflate = .init(compress: { bytes, _ in bytes }, decompress: { bytes, _ in bytes })
+        let name = "permessage-deflate"
+        let accepted = name + "; server_no_context_takeover; client_no_context_takeover"
+        let offers: [(String, String?)] = [
+            (name, accepted),
+            (name + "; client_max_window_bits", accepted),
+            (name + "; client_max_window_bits=12", accepted),
+            (name + "; server_max_window_bits=8", nil),
+            (name + "; server_max_window_bits=09", nil),
+            (name + "; server_max_window_bits", nil),
+            (name + "; client_max_window_bits=16", nil),
+            (name + "; server_no_context_takeover=1", nil),
+            (name + "; client_no_context_takeover; client_no_context_takeover", nil),
+            ("other; key=\"x, permessage-deflate, y\"", nil),
+            (name + "; unknown, " + name + "; server_max_window_bits=\"9\"", accepted + "; server_max_window_bits=9"),
+        ]
+        for (value, expected) in offers {
+            var request = HTTPRequest(method: .connect, scheme: "https", authority: "localhost", path: "/echo")
+            request.extendedConnectProtocol = "websocket"
+            request.headerFields[.secWebSocketVersion] = "13"
+            request.headerFields[.secWebSocketExtensions] = value
+            let offer = try #require(NIOHTTPServer.WebSocketUpgradeRequest(request, httpVersion: .http2))
+            #expect(offer.response().headerFields[.secWebSocketExtensions] == nil)
+            let response = offer.response(configuration: configuration)
+            #expect(response.headerFields[.secWebSocketExtensions] == expected, "Offer: \(value)")
+        }
+    }
+
+    @available(anyAppleOS 27.0, *)
     #if HTTP3
     @Test(
         "WebSocket survives the body deadline",

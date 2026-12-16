@@ -85,6 +85,9 @@ extension NIOHTTPServer {
         /// Allow at least 127 bytes for a full Pong frame. Close has its own reserved space.
         public var maxOutboundBufferSize: Int
 
+        /// Enables permessage-deflate negotiation when a codec is supplied.
+        public var perMessageDeflate: WebSocketPerMessageDeflate?
+
         /// Total budget from queuing the first Close through transport teardown.
         public var closeTimeout: Duration
 

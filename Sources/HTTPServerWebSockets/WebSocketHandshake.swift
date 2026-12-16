@@ -51,6 +51,7 @@ extension NIOHTTPServer {
         }
 
         let handshake: Handshake
+        let deflateOffer: WebSocketDeflateOffer?
 
         /// The subprotocols the client offered in `Sec-WebSocket-Protocol`, most preferred first.
         public let subprotocols: [String]
@@ -114,6 +115,7 @@ extension NIOHTTPServer {
                 !offers.isEmpty || request.headerFields[.secWebSocketProtocol] == nil
             else { return nil }
             self.subprotocols = offers
+            self.deflateOffer = WebSocketDeflateOffer.negotiate(request.headerFields[values: .secWebSocketExtensions])
         }
 
         /// The response that accepts this request.
@@ -121,7 +123,12 @@ extension NIOHTTPServer {
         /// - Parameters:
         ///   - subprotocol: The subprotocol to speak, which must be one of ``subprotocols``, or `nil` for none.
         ///   - additionalFields: Any further fields to send with the response, such as cookies.
-        public func response(subprotocol: String? = nil, additionalFields: HTTPFields = [:]) -> HTTPResponse {
+        ///   - configuration: The same configuration that will be used to accept the upgrade.
+        public func response(
+            subprotocol: String? = nil,
+            additionalFields: HTTPFields = [:],
+            configuration: WebSocketConfiguration = .init()
+        ) -> HTTPResponse {
             var response: HTTPResponse
             switch self.handshake {
             case .http1Upgrade(let acceptKey):
@@ -136,6 +143,8 @@ extension NIOHTTPServer {
             if let subprotocol {
                 response.headerFields[.secWebSocketProtocol] = subprotocol
             }
+            response.headerFields[.secWebSocketExtensions] =
+                configuration.perMessageDeflate == nil ? nil : self.deflateOffer?.response
             return response
         }
     }
