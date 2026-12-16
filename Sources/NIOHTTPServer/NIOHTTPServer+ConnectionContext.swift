@@ -17,6 +17,10 @@ import NIOCore
 import NIOSSL
 public import X509
 
+#if HTTP3
+public import NIOQUICHelpers
+#endif
+
 @available(anyAppleOS 27.0, *)
 extension NIOHTTPServer {
     /// The application-level HTTP version negotiated for a connection.
@@ -82,35 +86,33 @@ extension NIOHTTPServer {
             self.eventManager = ConnectionEventManager(remoteAddress: remoteAddress)
         }
 
-        /// Runs `operation` while `onEvent` is called for each event that happens on the connection.
+        #if HTTP3
+        /// Runs `operation` while `onEvent` is called whenever the connection's active path changes.
         ///
-        /// Use this to react to changes in the connection beneath a request, such as the peer's address changing when a
-        /// client migrates an HTTP/3 connection to a new network path:
+        /// Use this to react to the client migrating an HTTP/3 connection to a new network path (RFC 9000 § 9), or to
+        /// that path being validated:
         ///
         /// ```swift
         /// try await requestContext.withConnectionEventHandler {
         ///     try await handleRequest()
-        /// } onEvent: { event in
-        ///     switch event {
-        ///     case .remoteAddressChanged(let address):
-        ///         logger.info("Client migrated", metadata: ["address": "\(address)"])
-        ///     default:
-        ///         break
-        ///     }
+        /// } onEvent: { path in
+        ///     logger.info("Active path changed", metadata: ["address": "\(path.remoteAddress)"])
         /// }
         /// ```
         ///
         /// `onEvent` is registered before `operation` starts and removed once it finishes, whether it returns or throws.
-        /// It is first called with the connection's current state, before `operation` starts, and then with each change
-        /// while `operation` is running: there is no need to also read the state from the context. Events are not buffered.
+        /// It is first called with the connection's current path, before `operation` starts, and then with each update
+        /// while `operation` is running, so it never misses a change or hears about one twice. Updates are not
+        /// buffered.
         ///
         /// - Parameters:
         ///   - operation: The work to run, typically the rest of the request handler.
-        ///   - onEvent: Called with each event that happens on the connection while `operation` is running.
+        ///   - onEvent: Called with the connection's current path, and then with each update to it while `operation` is
+        ///     running.
         /// - Returns: The value returned by `operation`.
         public func withConnectionEventHandler<Return, Failure: Error>(
             operation: () async throws(Failure) -> Return,
-            onEvent: sending (ConnectionEvent) -> Void
+            onEvent: sending (QUICPathUpdateEvent) -> Void
         ) async throws(Failure) -> Return {
             // The method below needs `operation` to be `sending`, because the compiler wrongly
             // treats the closure it passes to `withoutActuallyEscaping` as nonisolated, and so
@@ -123,7 +125,7 @@ extension NIOHTTPServer {
 
         private func withEventHandlerRegistered<Return, Failure: Error>(
             operation: sending () async throws(Failure) -> Return,
-            onEvent: sending (ConnectionEvent) -> Void
+            onEvent: sending (QUICPathUpdateEvent) -> Void
         ) async throws(Failure) -> Return {
             // `onEvent` is stored while `operation` runs, but is guaranteed to be removed again before this method
             // returns, so it doesn't really escape: `withoutActuallyEscaping` checks that at runtime.
@@ -139,9 +141,10 @@ extension NIOHTTPServer {
             }
         }
 
-        /// Applies an `event` received on the connection to this context, then passes it to the registered handlers.
-        func connectionEventReceived(_ event: ConnectionEvent) {
+        /// Applies a path update received on the connection to this context, then passes it to the registered handlers.
+        func connectionEventReceived(_ event: QUICPathUpdateEvent) {
             self.eventManager.send(event)
         }
+        #endif
     }
 }

@@ -398,6 +398,14 @@ extension NIOHTTPServer {
                         validatedPeerCertificateChain: nil
                     )
 
+                    // The QUIC stack sends an event when the active path changes, but not for the path the connection
+                    // starts on, which is always validated.
+                    if let remoteAddress = connectionChannel.remoteAddress {
+                        context.connectionEventReceived(
+                            QUICPathUpdateEvent(remoteAddress: remoteAddress, isValidated: true)
+                        )
+                    }
+
                     // First in the pipeline, so that it sees the events the QUIC stack fires into the connection channel
                     // before any other handler can consume them.
                     try connectionChannel.pipeline.syncOperations.addHandler(

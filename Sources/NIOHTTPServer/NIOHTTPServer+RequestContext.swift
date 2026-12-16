@@ -16,6 +16,10 @@ public import HTTPAPIs
 import NIOCore
 public import X509
 
+#if HTTP3
+public import NIOQUICHelpers
+#endif
+
 @available(anyAppleOS 27.0, *)
 extension NIOHTTPServer {
     /// The request context provided to handlers by ``NIOHTTPServer``.
@@ -24,7 +28,8 @@ extension NIOHTTPServer {
     /// - ``HTTPServerCapability/ConnectionInfo`` — peer / local addresses.
     /// - ``HTTPServerCapability/HTTPVersion`` — HTTP version of the connection.
     /// - ``HTTPServerCapability/PeerCertificate`` — mTLS-validated peer chain.
-    /// - ``HTTPServerCapability/ConnectionEvents`` — events on the connection carrying the request.
+    /// - ``HTTPServerCapability/ConnectionEvents`` — active path changes of the connection carrying the request
+    ///   (HTTP/3 only).
     ///
     /// Generic library code can constrain on these capabilities to access
     /// per-request data without depending on ``NIOHTTPServer`` directly.
@@ -82,16 +87,18 @@ extension NIOHTTPServer.RequestContext: HTTPServerCapability.PeerCertificate {
     }
 }
 
+#if HTTP3
 @available(anyAppleOS 27.0, *)
 extension NIOHTTPServer.RequestContext: HTTPServerCapability.ConnectionEvents {
-    /// Runs `operation` while `onEvent` is called for each event that happens on the connection carrying this request,
-    /// such as the peer's address changing.
+    /// Runs `operation` while `onEvent` is called whenever the active path of the connection carrying this request
+    /// changes.
     ///
     /// See ``NIOHTTPServer/ConnectionContext/withConnectionEventHandler(operation:onEvent:)`` for details.
     public func withConnectionEventHandler<Return, Failure: Error>(
         operation: () async throws(Failure) -> Return,
-        onEvent: sending (NIOHTTPServer.ConnectionEvent) -> Void
+        onEvent: sending (QUICPathUpdateEvent) -> Void
     ) async throws(Failure) -> Return {
         try await self.connectionContext.withConnectionEventHandler(operation: operation, onEvent: onEvent)
     }
 }
+#endif
