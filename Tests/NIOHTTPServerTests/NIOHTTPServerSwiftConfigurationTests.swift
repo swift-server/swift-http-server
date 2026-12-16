@@ -908,12 +908,14 @@ struct NIOHTTPServerSwiftConfigurationTests {
             @Test("Valid file-based credentials with reloading")
             @available(anyAppleOS 27.0, *)
             func testValidFileConfigWithReloading() async throws {
+                let (leafPath, _, keyPath) = try TestCA.makeSelfSignedChain().writeToDisk()
+
                 let provider = InMemoryProvider(
                     values: [
                         "mode": "tls",
                         "credentialSource": "file",
-                        "certificateChainPEMPath": .init(.string("cert.pem"), isSecret: false),
-                        "privateKeyPEMPath": .init(.string("key.pem"), isSecret: false),
+                        "certificateChainPEMPath": .init(.string(leafPath), isSecret: false),
+                        "privateKeyPEMPath": .init(.string(keyPath), isSecret: false),
                         "refreshInterval": 60,
                     ]
                 )
@@ -1274,13 +1276,14 @@ struct NIOHTTPServerSwiftConfigurationTests {
             func testValidConfig() async throws {
                 let chain = try TestCA.makeSelfSignedChain()
                 let trustRootPEM = try chain.ca.serializeAsPEM().pemString
+                let (leafPath, _, keyPath) = try chain.writeToDisk()
 
                 let provider = InMemoryProvider(
                     values: [
                         "mode": "mTLS",
                         "credentialSource": "file",
-                        "certificateChainPEMPath": .init(.string("certs.pem"), isSecret: false),
-                        "privateKeyPEMPath": .init(.string("key.pem"), isSecret: false),
+                        "certificateChainPEMPath": .init(.string(leafPath), isSecret: false),
+                        "privateKeyPEMPath": .init(.string(keyPath), isSecret: false),
                         "trustRootsSource": "inline",
                         "trustRootsPEMString": .init(.string(trustRootPEM), isSecret: false),
                         "certificateVerificationMode": "noHostnameVerification",

@@ -116,8 +116,9 @@ additional fields:
 - `"file"`: The file paths to PEM-encoded certificate chain and private key files must be provided under the
   `certificateChainPEMPath` and `privateKeyPEMPath` keys.
     - When using this credential source, you may also choose to provide a `refreshInterval`. When this key is set,
-      credentials are reloaded periodically at the specified interval (in seconds). Otherwise, credentials are loaded
-      from disk once at startup.
+      credentials are reloaded periodically at the specified interval (in seconds). The server starts the reloader
+      when it begins serving and stops it when serving ends. Otherwise, credentials are loaded from disk once at
+      startup.
 - `"rawPublicKey"`: The file paths to DER-encoded public and private keys must be provided under the `publicKeyDERPath`
   and `privateKeyDERPath` keys. Note that raw public key credentials are only supported when serving over HTTP/3.
 
