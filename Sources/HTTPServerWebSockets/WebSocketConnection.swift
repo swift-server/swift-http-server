@@ -214,7 +214,8 @@ extension NIOHTTPServer {
                         if Task.isCancelled { return CancellationError() }
                         guard !state.stopped, !state.closing || isPong else { return WebSocketError.closed }
                         // Reserve capacity for the first Close even when all data slots are occupied.
-                        guard isClose || (state.pending.count < 32 && bytes.count <= (4 << 20) - state.byteCount)
+                        let available = self.configuration.maxOutboundBufferSize - state.byteCount
+                        guard isClose || (state.pending.count < 32 && bytes.count <= available)
                         else { return WebSocketError.bufferFull }
                         if isClose {
                             state.closing = true
@@ -235,14 +236,22 @@ extension NIOHTTPServer {
             }
         }
 
+        private func sendData(_ opcode: WebSocketOpcode, payload: some Collection<UInt8>) async throws {
+            // Reject a frame that can never fit before allocating its encoded bytes.
+            let count = payload.count
+            let headerSize = WebSocketFrameEncoder.headerSize(for: count)
+            guard count <= self.configuration.maxOutboundBufferSize - headerSize else {
+                throw WebSocketError.bufferFull
+            }
+            try await self.write(WebSocketFrameEncoder.frame(opcode, payload: payload))
+        }
+
         func send(text: String) async throws {
-            guard text.utf8.count <= (4 << 20) - 10 else { throw WebSocketError.bufferFull }
-            try await self.write(WebSocketFrameEncoder.frame(.text, payload: text.utf8))
+            try await self.sendData(.text, payload: text.utf8)
         }
 
         func send(binary: some Collection<UInt8>) async throws {
-            guard binary.count <= (4 << 20) - 10 else { throw WebSocketError.bufferFull }
-            try await self.write(WebSocketFrameEncoder.frame(.binary, payload: binary))
+            try await self.sendData(.binary, payload: binary)
         }
 
         func sendPing(_ payload: some Collection<UInt8>) async throws {

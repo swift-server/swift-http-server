@@ -154,15 +154,22 @@ struct WebSocketFrameDecoder: Sendable {
 
 /// Encodes the frames a server sends: unmasked, and never fragmented.
 enum WebSocketFrameEncoder {
+    static func headerSize(for length: Int) -> Int {
+        if length <= 125 { return 2 }
+        if length <= 0xFFFF { return 4 }
+        return 10
+    }
+
     static func frame(_ opcode: WebSocketOpcode, payload: some Collection<UInt8>) -> [UInt8] {
         let length = payload.count
+        let headerSize = self.headerSize(for: length)
         var bytes = [UInt8]()
-        bytes.reserveCapacity(length + 10)
+        bytes.reserveCapacity(length + headerSize)
 
         bytes.append(0x80 | opcode.rawValue)
-        if length <= 125 {
+        if headerSize == 2 {
             bytes.append(UInt8(length))
-        } else if length <= 0xFFFF {
+        } else if headerSize == 4 {
             bytes.append(126)
             bytes.append(UInt8(truncatingIfNeeded: length >> 8))
             bytes.append(UInt8(truncatingIfNeeded: length))

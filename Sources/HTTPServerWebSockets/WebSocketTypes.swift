@@ -81,11 +81,20 @@ extension NIOHTTPServer {
         /// The largest message accepted from the peer, in bytes. A larger one closes the WebSocket with `1009`.
         public var maxMessageSize: Int
 
+        /// Maximum queued outbound bytes, including frame headers. Defaults to 4 MiB.
+        /// Allow at least 127 bytes for a full Pong frame. Close has its own reserved space.
+        public var maxOutboundBufferSize: Int
+
         /// Total budget from queuing the first Close through transport teardown.
         public var closeTimeout: Duration
 
-        public init(maxMessageSize: Int = 1 << 20, closeTimeout: Duration = .seconds(5)) {
+        public init(
+            maxMessageSize: Int = 1 << 20,
+            maxOutboundBufferSize: Int = 4 << 20,
+            closeTimeout: Duration = .seconds(5)
+        ) {
             self.maxMessageSize = maxMessageSize
+            self.maxOutboundBufferSize = maxOutboundBufferSize
             self.closeTimeout = closeTimeout
         }
     }

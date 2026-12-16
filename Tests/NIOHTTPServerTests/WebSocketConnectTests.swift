@@ -125,6 +125,61 @@ struct WebSocketConnectTests {
 
 extension WebSocketConnectTests {
     @available(anyAppleOS 27.0, *)
+    @Test("The outbound byte limit includes the frame header", .timeLimit(.minutes(1)))
+    func outboundBufferSize() async throws {
+        var (server, client) = try TestHelpers.makeServerAndClientConfiguration(
+            for: .http2,
+            clientLogger: Logger(label: "WebSocketConnectTests.client"),
+            serverLogger: Logger(label: "WebSocketConnectTests.server")
+        ) { configuration in
+            configuration.supportedHTTPVersions = [.http2(config: .init(enableConnectProtocol: true))]
+        }
+        let negotiation = client.observeExtendedConnect()
+        try await TestHelpers.withClientServerRequestChannel(
+            clientConfiguration: client,
+            server: server,
+            serverHandler: HTTPServerClosureRequestHandler { request, context, reader, sender in
+                let handshake = try #require(
+                    NIOHTTPServer.WebSocketUpgradeRequest(request, httpVersion: context.httpVersion)
+                )
+                try await sender.acceptWebSocketUpgrade(
+                    handshake,
+                    reader: reader,
+                    configuration: .init(maxOutboundBufferSize: 130)
+                ) { inbound, outbound in
+                    // Both payloads require a four-byte header. Only 126 bytes fit.
+                    await #expect(throws: NIOHTTPServer.WebSocketError.bufferFull) {
+                        try await outbound.send(text: String(repeating: "x", count: 127))
+                    }
+                    await #expect(throws: NIOHTTPServer.WebSocketError.bufferFull) {
+                        try await outbound.send(binary: repeatElement(UInt8(42), count: 127))
+                    }
+                    try await outbound.send(binary: repeatElement(UInt8(42), count: 126))
+                    for try await _ in inbound {}
+                }
+            }
+        ) { _, inbound, outbound in
+            var responses = inbound.makeAsyncIterator()
+            var request = HTTPRequest(method: .connect, scheme: "https", authority: "localhost", path: "/echo")
+            request.extendedConnectProtocol = "websocket"
+            request.headerFields[.secWebSocketVersion] = "13"
+            let advertised = await negotiation.first(where: { _ in true })
+            try #require(advertised == true)
+            try await outbound.write(.head(request))
+            let head = try await responses.next()
+            try #require(head == .head(.init(status: .ok)))
+            var frame: [UInt8] = []
+            while frame.count < 130, case .body(let bytes) = try await responses.next() {
+                frame.append(contentsOf: bytes.readableBytesView)
+            }
+            #expect(frame == [0x82, 126, 0, 126] + [UInt8](repeating: 42, count: 126))
+            try await outbound.write(.body(ByteBuffer(bytes: [0x88, 0x82, 1, 2, 3, 4, 2, 234])))
+            try await outbound.write(.end(nil))
+            while try await responses.next() != nil {}
+        }
+    }
+
+    @available(anyAppleOS 27.0, *)
     @Test("HTTP/2 peer waits for server END_STREAM before sending its own", .timeLimit(.minutes(1)))
     func delayedFinish() async throws {
         var (server, client) = try TestHelpers.makeServerAndClientConfiguration(

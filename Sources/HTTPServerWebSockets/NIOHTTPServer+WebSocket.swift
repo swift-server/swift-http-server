@@ -51,7 +51,8 @@ extension NIOHTTPServer {
     /// Sends messages to a WebSocket peer.
     ///
     /// Concurrent sends are serialized in enqueue order. Success means the underlying async writer
-    /// accepted the frame. Queued frames are limited to 32 and 4 MiB, with room reserved for Close.
+    /// accepted the frame. Up to 32 frames can be queued within the configured byte limit
+    /// (4 MiB by default), with room reserved for Close.
     public struct WebSocketOutbound: Sendable {
         let connection: WebSocketConnection
 
@@ -146,7 +147,8 @@ extension NIOHTTPServer.ResponseSender {
     ) async throws -> Result {
         guard let context = self.protocolSwitchRequest,
             let offer = NIOHTTPServer.WebSocketUpgradeRequest(context.request, httpVersion: context.version),
-            configuration.maxMessageSize >= 0, configuration.closeTimeout > .zero,
+            configuration.maxMessageSize >= 0, configuration.maxOutboundBufferSize >= 127,
+            configuration.closeTimeout > .zero,
             response.headerFields[.secWebSocketExtensions] == nil
         else { throw ProtocolSwitchError.invalidHandshake }
         let selected = response.headerFields[.secWebSocketProtocol]
