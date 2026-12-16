@@ -27,7 +27,7 @@ enum WebSocketOpcode: UInt8, Sendable {
     }
 }
 
-/// One WebSocket frame as it came off the wire, with its payload already unmasked.
+/// An unmasked frame or part of a data frame, represented using continuation semantics.
 struct WebSocketFrame: Sendable {
     var isFinal: Bool
     var compressed: Bool
@@ -49,6 +49,17 @@ enum WebSocketFrameViolation: Error, Sendable {
 /// from. It decodes as a server: every frame has to be masked (RFC 6455 § 5.1).
 @available(anyAppleOS 27.0, *)
 struct WebSocketFrameDecoder: Sendable {
+    private struct Payload: Sendable {
+        let isFinal: Bool
+        let compressed: Bool
+        let opcode: WebSocketOpcode
+        let length: Int
+        let mask: (UInt8, UInt8, UInt8, UInt8)
+        var offset = 0
+    }
+
+    private var pending: Payload?
+
     /// Bytes received but not yet returned as part of a frame, starting at `readIndex`.
     private var buffer: [UInt8] = []
     private var readIndex = 0
@@ -65,8 +76,7 @@ struct WebSocketFrameDecoder: Sendable {
 
     /// Adds bytes read from the peer.
     mutating func append(_ bytes: borrowing Span<UInt8>) {
-        // Drop what has already been decoded before growing. What is left is at most one incomplete frame, and it
-        // is only moved once: until that frame completes, `readIndex` stays at the front.
+        // Keep only the undecoded part of a header or control frame.
         if self.readIndex == self.buffer.count {
             self.buffer.removeAll(keepingCapacity: true)
             self.readIndex = 0
@@ -79,8 +89,10 @@ struct WebSocketFrameDecoder: Sendable {
         }
     }
 
-    /// Decodes the next complete frame, or returns `nil` when more bytes are needed.
+    /// Returns data as it arrives so invalid text can be rejected before the end of a frame.
+    /// Control frames are always returned whole.
     mutating func nextFrame() throws(WebSocketFrameViolation) -> WebSocketFrame? {
+        if let pending = self.pending { return self.takePayload(pending) }
         let available = self.buffer.count - self.readIndex
         guard available >= 2 else { return nil }
 
@@ -133,29 +145,56 @@ struct WebSocketFrameDecoder: Sendable {
         }
 
         let maskSize = 4
-        guard length <= available - headerSize - maskSize else { return nil }
+        guard available >= headerSize + maskSize else { return nil }
+        if opcode.isControl && length > available - headerSize - maskSize { return nil }
 
         let maskStart = self.readIndex + headerSize
         let mask = (
             self.buffer[maskStart], self.buffer[maskStart + 1], self.buffer[maskStart + 2], self.buffer[maskStart + 3]
         )
-        let payloadStart = maskStart + maskSize
+        self.readIndex = maskStart + maskSize
+        return self.takePayload(
+            Payload(isFinal: isFinal, compressed: compressed, opcode: opcode, length: length, mask: mask)
+        )
+    }
 
+    private mutating func takePayload(_ frame: Payload) -> WebSocketFrame? {
+        let remaining = frame.length - frame.offset
+        let count = min(remaining, self.buffer.count - self.readIndex)
+        guard count > 0 || remaining == 0 else {
+            self.pending = frame
+            return nil
+        }
+
+        let mask = frame.mask
         var payload = [UInt8]()
-        payload.reserveCapacity(length)
-        for offset in 0..<length {
+        payload.reserveCapacity(count)
+        for offset in 0..<count {
             let key: UInt8
-            switch offset & 3 {
+            switch (frame.offset + offset) & 3 {
             case 0: key = mask.0
             case 1: key = mask.1
             case 2: key = mask.2
             default: key = mask.3
             }
-            payload.append(self.buffer[payloadStart + offset] ^ key)
+            payload.append(self.buffer[self.readIndex + offset] ^ key)
         }
 
-        self.readIndex = payloadStart + length
-        return WebSocketFrame(isFinal: isFinal, compressed: compressed, opcode: opcode, payload: payload)
+        self.readIndex += count
+        let complete = count == remaining
+        if complete {
+            self.pending = nil
+        } else {
+            var rest = frame
+            rest.offset += count
+            self.pending = rest
+        }
+        return WebSocketFrame(
+            isFinal: complete && frame.isFinal,
+            compressed: frame.offset == 0 && frame.compressed,
+            opcode: frame.offset == 0 ? frame.opcode : .continuation,
+            payload: payload
+        )
     }
 }
 

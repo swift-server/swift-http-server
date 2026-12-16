@@ -28,7 +28,7 @@ extension NIOHTTPServer {
             var decoder: WebSocketFrameDecoder
 
             /// The message being reassembled from fragments, if one has been started.
-            var fragments: (isText: Bool, compressed: Bool, bytes: [UInt8])?
+            var fragments: (isText: Bool, compressed: Bool, bytes: [UInt8], validated: Int)?
 
             /// A spare buffer, swapped with the reader's on every read so that neither side allocates per read.
             var spare = UniqueArray<UInt8>()
@@ -58,6 +58,7 @@ extension NIOHTTPServer {
         private let output = Mutex(Output())
         private let wakeWriter = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
         private let readerDone = AsyncStream<Void>.makeStream()
+        private let demand: (stream: AsyncStream<Void>, continuation: AsyncStream<Void>.Continuation)?
         private let messages = AsyncThrowingStream<WebSocketMessage, any Error>.makeStream(
             bufferingPolicy: .bufferingOldest(8)
         )
@@ -72,6 +73,7 @@ extension NIOHTTPServer {
             deflateOffer: WebSocketDeflateOffer?
         ) {
             self.configuration = configuration
+            self.demand = configuration.readAhead ? nil : AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
             let window = configuration.perMessageDeflate == nil ? nil : deflateOffer.map { $0.serverWindow ?? 15 }
             self.serverWindow = window
             self.control = writer.control
@@ -108,6 +110,7 @@ extension NIOHTTPServer {
                 })
             else { throw WebSocketError.concurrentRead }
             defer { self.reading.withLock { $0 = false } }
+            self.demand?.continuation.yield(())
             var iterator = self.messages.stream.makeAsyncIterator()
             return try await iterator.next()
         }
@@ -150,7 +153,15 @@ extension NIOHTTPServer {
             defer { self.readerDone.continuation.finish() }
             guard var side = self.reader.withLock({ $0.take() }) else { return }
             do {
-                while let message = try await self.readMessage(from: &side) {
+                var demand = self.demand?.stream.makeAsyncIterator()
+                while true {
+                    // In ordered request/reply mode the next frame cannot overtake the previous reply.
+                    // Finishing the demand stream releases the reader to complete a local Close.
+                    if demand != nil {
+                        if await demand?.next() == nil { demand = nil }
+                        try Task.checkCancellation()
+                    }
+                    guard let message = try await self.readMessage(from: &side) else { break }
                     if self.output.withLock({ $0.closing }) { continue }
                     guard case .enqueued = self.messages.continuation.yield(message) else {
                         try? await self.sendClose(code: .policyViolation, reason: "Reader stalled")
@@ -235,6 +246,7 @@ extension NIOHTTPServer {
                     if let failure {
                         completion.resume(throwing: failure)
                     } else {
+                        if isClose { self.demand?.continuation.finish() }
                         self.wakeWriter.continuation.yield(())
                     }
                 }
@@ -402,6 +414,7 @@ extension NIOHTTPServer.WebSocketConnection.ReadSide {
         let compressed: Bool
         let maxMessageSize = configuration.maxMessageSize
         var bytes: [UInt8]
+        var validated = 0
 
         switch frame.opcode {
         case .text, .binary:
@@ -412,19 +425,31 @@ extension NIOHTTPServer.WebSocketConnection.ReadSide {
             bytes = frame.payload
 
         case .continuation:
-            guard let fragments = self.fragments.take() else { throw .protocolViolation }
+            guard var fragments = self.fragments.take() else { throw .protocolViolation }
             guard frame.payload.count <= maxMessageSize - fragments.bytes.count else { throw .messageTooBig }
             isText = fragments.isText
             compressed = fragments.compressed
+            validated = fragments.validated
+            fragments.bytes.append(contentsOf: frame.payload)
             bytes = fragments.bytes
-            bytes.append(contentsOf: frame.payload)
 
         case .close, .ping, .pong:
             return nil
         }
 
         guard frame.isFinal else {
-            self.fragments = (isText, compressed, bytes)
+            if isText && !compressed {
+                // Restart at the last complete scalar. Only an incomplete trailing scalar can
+                // become valid when the next chunk arrives.
+                do {
+                    _ = try UTF8Span(validating: bytes.span.extracting(validated...))
+                    validated = bytes.count
+                } catch {
+                    guard error.kind == .truncatedScalar else { throw .invalidPayloadData }
+                    validated += error.byteOffsets.lowerBound
+                }
+            }
+            self.fragments = (isText, compressed, bytes, validated)
             return nil
         }
 

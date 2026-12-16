@@ -20,8 +20,9 @@ extension NIOHTTPServer {
     /// The messages a WebSocket peer sends.
     ///
     /// Iteration ends when the peer closes the WebSocket, and throws if the peer breaks the protocol or goes away
-    /// without closing. One iterator can consume up to eight buffered messages.
+    /// without closing. By default one iterator can consume up to eight buffered messages.
     /// A ninth outstanding message causes the server to close the WebSocket.
+    /// With read-ahead disabled, each call to next() requests exactly one message.
     public struct WebSocketInbound: AsyncSequence, Sendable {
         public typealias Element = WebSocketMessage
 
