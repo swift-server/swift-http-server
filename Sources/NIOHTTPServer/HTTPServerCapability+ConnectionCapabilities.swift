@@ -15,6 +15,10 @@
 public import HTTPAPIs
 public import X509
 
+#if HTTP3
+public import NIOQUICHelpers
+#endif
+
 @available(anyAppleOS 27.0, *)
 extension HTTPServerCapability {
     /// A request-context capability exposing connection-scoped peer and local addresses.
@@ -55,28 +59,29 @@ extension HTTPServerCapability {
         var validatedPeerCertificateChain: X509.ValidatedCertificateChain? { get }
     }
 
-    /// A request-context capability exposing the events that happen on the connection carrying the request.
+    #if HTTP3
+    /// A request-context capability exposing changes to the active path of the connection carrying the request.
     ///
     /// Servers whose request context conforms to this capability let request
-    /// handlers react to changes in the connection beneath them, such as the
-    /// peer's address changing when a client migrates an HTTP/3 connection to
-    /// a new network path.
+    /// handlers react to the client migrating an HTTP/3 connection to a new
+    /// network path, or to that path being validated.
     public protocol ConnectionEvents: RequestContext {
-        /// Runs `operation` while `onEvent` is called for each event that happens on the connection carrying the
-        /// request.
+        /// Runs `operation` while `onEvent` is called whenever the active path of the connection carrying the
+        /// request changes.
         ///
         /// `onEvent` is registered before `operation` starts and removed once it finishes. It is first called with the
-        /// connection's current state, before `operation` starts, and then with each change while `operation` is
-        /// running. Events are not buffered.
+        /// connection's current path, before `operation` starts, and then with each update while `operation` is
+        /// running. Updates are not buffered.
         ///
         /// - Parameters:
         ///   - operation: The work to run, typically the rest of the request handler.
-        ///   - onEvent: Called with the connection's current state, and then with each event that happens on it while
-        ///     `operation` is running.
+        ///   - onEvent: Called with the connection's current path, and then with each update to it while `operation` is
+        ///     running.
         /// - Returns: The value returned by `operation`.
         func withConnectionEventHandler<Return, Failure: Error>(
             operation: () async throws(Failure) -> Return,
-            onEvent: sending (NIOHTTPServer.ConnectionEvent) -> Void
+            onEvent: sending (QUICPathUpdateEvent) -> Void
         ) async throws(Failure) -> Return
     }
+    #endif
 }
