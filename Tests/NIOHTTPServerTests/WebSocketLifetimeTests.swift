@@ -316,10 +316,12 @@ struct WebSocketLifetimeTests {
     @Test("A send-only route answers Ping and Close with unread data", .timeLimit(.minutes(1)))
     func unreadBeforeClose() async throws {
         let (hold, release) = AsyncStream<Void>.makeStream()
+        let (finished, finish) = AsyncStream.makeStream(of: Void.self)
         try await Self.withWebSocket(configuration: .init()) { _, _, _ in
             for await _ in hold {}
         } onExit: { error in
             #expect(error == nil)
+            finish.finish()
         } body: { _, inbound, outbound in
             defer { release.finish() }
             try await outbound.write(Self.clientFrame(opcode: 1, [65]))
@@ -333,6 +335,9 @@ struct WebSocketLifetimeTests {
             }
             #expect(frames.all() == [.init(opcode: 10, payload: [42]), .init(opcode: 8, payload: [3, 232])])
             try await outbound.write(.data(.init(data: .byteBuffer(ByteBuffer()), endStream: true)))
+            // Keep the connection open until the handler has observed END_STREAM and returned.
+            release.finish()
+            for await _ in finished {}
         }
     }
 
