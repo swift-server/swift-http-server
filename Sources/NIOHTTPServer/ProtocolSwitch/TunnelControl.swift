@@ -17,6 +17,7 @@ import NIOHTTPTypes
 import Synchronization
 
 #if HTTP3
+import HTTPTypes
 import NIOQUICHelpers
 #endif
 
@@ -57,7 +58,7 @@ extension NIOHTTPServer {
             #if HTTP3
             if self.version == .http3 {
                 // H3_REQUEST_CANCELLED. A normal QUIC close would send FIN, not RESET_STREAM.
-                let code = QUICApplicationErrorCode(0x010c)!
+                let code = QUICApplicationErrorCode(HTTPTypes.HTTP3ErrorCode.requestCancelled.rawValue)!
                 channel.triggerUserOutboundEvent(QUICResetStreamEvent(code: code), promise: nil)
                 channel.triggerUserOutboundEvent(QUICStopSendingEvent(code: code), promise: nil)
             }

@@ -138,7 +138,7 @@ let package = Package(
                 "ExampleSupport",
                 .product(name: "Logging", package: "swift-log"),
                 .product(name: "NIOHTTP2", package: "swift-nio-http2"),
-                .product(name: "NIOHTTP3", package: "swift-nio-http3", condition: .when(traits: ["HTTP3"])),
+                .product(name: "HTTP3", package: "swift-nio-http3", condition: .when(traits: ["HTTP3"])),
                 "NIOHTTPServer",
             ],
             swiftSettings: extraSettings
@@ -180,6 +180,7 @@ let package = Package(
                     package: "swift-nio-quic-helpers",
                     condition: .when(traits: ["HTTP3"])
                 ),
+                .product(name: "HTTP3", package: "swift-nio-http3", condition: .when(traits: ["HTTP3"])),
                 .product(name: "NIOHTTP3", package: "swift-nio-http3", condition: .when(traits: ["HTTP3"])),
                 .product(name: "HTTPAPIs", package: "swift-http-api-proposal"),
                 .product(name: "SystemPackage", package: "swift-system"),
@@ -199,6 +200,7 @@ let package = Package(
         .testTarget(
             name: "NIOHTTPServerTests",
             dependencies: [
+                .product(name: "HTTP3", package: "swift-nio-http3", condition: .when(traits: ["HTTP3"])),
                 .product(name: "Logging", package: "swift-log"),
                 .product(name: "SystemPackage", package: "swift-system"),
                 .product(name: "ServiceLifecycle", package: "swift-service-lifecycle"),

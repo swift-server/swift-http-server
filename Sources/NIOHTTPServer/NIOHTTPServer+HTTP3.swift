@@ -14,6 +14,7 @@
 
 #if HTTP3
 import HTTP3
+import HTTPTypes
 import Logging
 import NIOCore
 import NIOEmbedded
@@ -559,7 +560,7 @@ extension NIOHTTPServer {
                 // RFC 9114 §4.4. A forbidden HEADERS frame requires H3_FRAME_UNEXPECTED.
                 context.channel.parent?.triggerUserOutboundEvent(
                     QUICCloseConnectionEvent(
-                        code: QUICApplicationErrorCode(0x105)!,
+                        code: QUICApplicationErrorCode(HTTPTypes.HTTP3ErrorCode.frameUnexpected.rawValue)!,
                         reasonPhrase: "Trailers on CONNECT"
                     ),
                     promise: nil
