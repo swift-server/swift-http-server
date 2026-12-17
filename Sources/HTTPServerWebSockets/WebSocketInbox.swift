@@ -24,9 +24,10 @@ extension NIOHTTPServer {
     final class WebSocketInbox: Sendable {
         private struct State {
             var buffer: [WebSocketMessage] = []
+            var byteCount = 0
 
-            /// The reader, waiting for room. There is only one when the buffer is full.
-            var offer: (message: WebSocketMessage, continuation: CheckedContinuation<Bool, Never>)?
+            /// Suspended after delivering a message, before decoding another one.
+            var producer: CheckedContinuation<Void, Never>?
 
             /// The route, waiting for a message. There is only one when the buffer is empty.
             var taker: CheckedContinuation<WebSocketMessage?, any Error>?
@@ -39,55 +40,65 @@ extension NIOHTTPServer {
         }
 
         private enum Offered {
-            case answered(Bool)
+            case done
             case delivered(CheckedContinuation<WebSocketMessage?, any Error>)
             case waiting
         }
 
         private enum Taken {
-            case message(WebSocketMessage, room: CheckedContinuation<Bool, Never>?)
+            case message(WebSocketMessage, room: CheckedContinuation<Void, Never>?)
             case end(Result<Void, any Error>)
             case cancelled
             case waiting
         }
 
-        private let capacity: Int
+        private let maxBytes: Int
+        private let maxMessageSize: Int
         private let state = Mutex(State())
 
-        init(capacity: Int) {
-            precondition(capacity > 0)
-            self.capacity = capacity
+        init(maxBytes: Int, maxMessageSize: Int) {
+            self.maxBytes = maxBytes
+            self.maxMessageSize = maxMessageSize
         }
 
-        /// Hands a message to the route, waiting for room if there is none.
-        ///
-        /// - Returns: Whether the message was kept. It is dropped if this side is closing, or if the task is
-        ///   cancelled while it waits.
-        func offer(_ message: WebSocketMessage) async -> Bool {
+        // Reserve room for a whole decoded message before reading it. A suspended producer must
+        // not retain one more message outside the queue, even when compression is negotiated.
+        private func hasRoom(_ state: State) -> Bool {
+            state.buffer.count < 8 && self.maxMessageSize <= self.maxBytes - state.byteCount
+        }
+
+        private func size(_ message: WebSocketMessage) -> Int {
+            switch message {
+            case .text(let text): text.utf8.count
+            case .binary(let bytes): bytes.count
+            }
+        }
+
+        /// Hands a message to the route, then waits until there is room for the next one.
+        func offer(_ message: WebSocketMessage) async {
             await withTaskCancellationHandler {
-                await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                await withCheckedContinuation { continuation in
                     let offered = self.state.withLock { state -> Offered in
-                        if state.discarding || state.end != nil || Task.isCancelled { return .answered(false) }
+                        if state.discarding || state.end != nil || Task.isCancelled { return .done }
                         if let taker = state.taker.take() { return .delivered(taker) }
-                        if state.buffer.count < self.capacity {
-                            state.buffer.append(message)
-                            return .answered(true)
-                        }
-                        state.offer = (message, continuation)
+                        state.buffer.append(message)
+                        state.byteCount += self.size(message)
+                        if self.hasRoom(state) { return .done }
+                        state.producer = continuation
                         return .waiting
                     }
                     switch offered {
-                    case .answered(let kept):
-                        continuation.resume(returning: kept)
+                    case .done:
+                        continuation.resume()
                     case .delivered(let taker):
                         taker.resume(returning: message)
-                        continuation.resume(returning: true)
+                        continuation.resume()
                     case .waiting:
                         ()
                     }
                 }
             } onCancel: {
-                self.state.withLock { $0.offer.take() }?.continuation.resume(returning: false)
+                self.state.withLock { $0.producer.take() }?.resume()
             }
         }
 
@@ -99,10 +110,9 @@ extension NIOHTTPServer {
                     let taken = self.state.withLock { state -> Taken in
                         if !state.buffer.isEmpty {
                             let message = state.buffer.removeFirst()
-                            // The message the reader was waiting to hand over takes the place that has come free.
-                            guard let offer = state.offer.take() else { return .message(message, room: nil) }
-                            state.buffer.append(offer.message)
-                            return .message(message, room: offer.continuation)
+                            state.byteCount -= self.size(message)
+                            let producer = self.hasRoom(state) ? state.producer.take() : nil
+                            return .message(message, room: producer)
                         }
                         if let end = state.end { return .end(end) }
                         if Task.isCancelled { return .cancelled }
@@ -111,7 +121,7 @@ extension NIOHTTPServer {
                     }
                     switch taken {
                     case .message(let message, let room):
-                        room?.resume(returning: true)
+                        room?.resume()
                         continuation.resume(returning: message)
                     case .end(.success):
                         continuation.resume(returning: nil)
@@ -130,11 +140,22 @@ extension NIOHTTPServer {
 
         /// Stops keeping messages, because this side has started closing. What is already buffered can still be taken.
         func stopAccepting() {
-            let offer = self.state.withLock { state in
+            let producer = self.state.withLock { state in
                 state.discarding = true
-                return state.offer.take()
+                return state.producer.take()
             }
-            offer?.continuation.resume(returning: false)
+            producer?.resume()
+        }
+
+        /// A route may remain busy after the transport has been aborted. Release stored payloads
+        /// without waiting for that route to resume or for it to drop its inbound sequence.
+        func discardOnTimeout() {
+            self.stopAccepting()
+            self.state.withLock { state in
+                state.buffer.removeAll()
+                state.byteCount = 0
+            }
+            self.finish(throwing: WebSocketError.abnormalClosure)
         }
 
         /// Records how the reader finished. The route finds out once it has taken what is buffered.
