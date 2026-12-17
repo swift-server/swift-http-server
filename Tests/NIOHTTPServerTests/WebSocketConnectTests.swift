@@ -142,12 +142,11 @@ struct WebSocketConnectTests {
                     NIOHTTPServer.WebSocketUpgradeRequest(request, httpVersion: context.httpVersion)
                 )
                 try await sender.acceptWebSocketUpgrade(handshake, reader: reader) { inbound, outbound in
-                    var writer = outbound
-                    let close = try await inbound.forEachBuffer { batch in
+                    let close = try await inbound.forEachMessage { message in
                         for await _ in canEcho {}
-                        try await writer.write(buffer: &batch)
+                        try await outbound.send(message)
                     }
-                    #expect(close?.code == .normalClosure)
+                    #expect(close.code == .normalClosure)
                     // The peer initiates Close and waits for us to finish the stream before releasing the route.
                     for await _ in hold {}
                 }

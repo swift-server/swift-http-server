@@ -21,15 +21,15 @@ extension NIOHTTPServer {
     /// A lifetime anchor created for each invocation of the upgrade handler or one of its children.
     struct WebSocketScope {}
 
-    /// The single reader for this socket. Each read requests one complete message, including empty
-    /// text and binary messages. The terminal read contains the peer's Close frame and no message.
-    public struct WebSocketInbound: AsyncReader, Sendable, ~Copyable, ~Escapable {
-        public typealias ReadElement = WebSocketMessage
-        public typealias Buffer = UniqueArray<WebSocketMessage>
-        public typealias ReadFailure = any Error
-        public typealias FinalElement = WebSocketCloseFrame
+    /// Keep the mutating AsyncReader requirement behind a consuming interface so an
+    /// application cannot attempt another read after Close.
+    private struct MessageReader: AsyncReader, Sendable, ~Copyable, ~Escapable {
+        typealias ReadElement = WebSocketMessage
+        typealias Buffer = UniqueArray<WebSocketMessage>
+        typealias ReadFailure = any Error
+        typealias FinalElement = WebSocketCloseFrame
 
-        fileprivate let connection: WebSocketConnection
+        let connection: WebSocketConnection
         private var buffer = Buffer()
         private var ended = false
 
@@ -38,7 +38,7 @@ extension NIOHTTPServer {
             self.connection = connection
         }
 
-        public mutating func read<Result: ~Copyable, Failure: Error>(
+        mutating func read<Result: ~Copyable, Failure: Error>(
             body: (inout Buffer, consuming FinalElement?) async throws(Failure) -> Result
         ) async throws(EitherError<ReadFailure, Failure>) -> Result {
             guard !self.ended else { throw .first(WebSocketError.closed) }
@@ -63,6 +63,16 @@ extension NIOHTTPServer {
                 throw .second(error)
             }
         }
+    }
+
+    /// The only input for a socket. Both traversal and a single pull consume the reader.
+    public struct WebSocketInbound: Sendable, ~Copyable, ~Escapable {
+        private var reader: MessageReader
+
+        @_lifetime(borrow scope)
+        init(connection: WebSocketConnection, scope: borrowing WebSocketScope) {
+            self.reader = MessageReader(connection: connection, scope: scope)
+        }
 
         /// Process messages in wire order until the peer closes. The traversal consumes this reader.
         /// Await replies inside the callback. A terminal frame allows a short bounded wait for pending replies.
@@ -71,7 +81,7 @@ extension NIOHTTPServer {
             _ body: (WebSocketMessage) async throws -> Void
         ) async throws -> WebSocketCloseFrame {
             do {
-                if let close = try await self.forEachBuffer(body: { buffer in
+                if let close = try await self.reader.forEachBuffer(body: { buffer in
                     while !buffer.isEmpty { try await body(buffer.removeFirst()) }
                 }) {
                     return close
@@ -82,18 +92,35 @@ extension NIOHTTPServer {
             throw WebSocketError.abnormalClosure
         }
 
-        /// Transfer the reader to the next step only when there was a message. EOF consumes it.
+        /// One message and the only handle that can continue reading this socket.
+        public struct Received: ~Copyable, ~Escapable {
+            public let message: WebSocketMessage
+            private var input: WebSocketInbound
+
+            @_lifetime(copy remaining)
+            fileprivate init(message: WebSocketMessage, remaining: consuming WebSocketInbound) {
+                self.message = message
+                self.input = remaining
+            }
+
+            /// Save the message before consuming this result.
+            @_lifetime(copy self)
+            public consuming func remaining() -> WebSocketInbound { self.input }
+        }
+
+        /// Pull one complete message. On Close there is no reader left to reuse.
         @_lifetime(copy self)
-        public consuming func receive(into message: inout WebSocketMessage?) async throws -> Self? {
+        public consuming func receive() async throws -> Received? {
+            var message: WebSocketMessage?
             do {
-                message = try await self.read { buffer, _ in
+                message = try await self.reader.read { buffer, _ in
                     buffer.isEmpty ? nil : buffer.removeFirst()
                 }
             } catch {
                 try error.unwrap()
             }
-            guard message != nil else { return nil }
-            return self
+            guard let message else { return nil }
+            return Received(message: message, remaining: self)
         }
 
         /// Hand both directions to a group with exactly one reader and any number of producers.
@@ -104,8 +131,8 @@ extension NIOHTTPServer {
             receiving: @escaping @Sendable (consuming WebSocketInbound, consuming WebSocketSender) async throws -> Void,
             sending: [@Sendable (consuming WebSocketSender) async throws -> Void]
         ) async throws {
-            let connection = self.connection
-            guard !self.ended, connection === output.sender.connection else { throw WebSocketError.closed }
+            let connection = self.reader.connection
+            guard connection === output.sender.connection else { throw WebSocketError.closed }
             try await withThrowingTaskGroup(of: Void.self) { group in
                 group.addTask {
                     let scope = WebSocketScope()

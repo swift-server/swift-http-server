@@ -35,15 +35,17 @@ struct WebSocketLifetimeTests {
     @Test("AsyncStreaming forwards whole messages and a final batch before Close", .timeLimit(.minutes(1)))
     func finalBatch() async throws {
         try await Self.withWebSocket(configuration: .init()) { _, input, output in
-            var reader = input
-            var writer = output
-            try await reader.read { buffer, close in
-                #expect(close == nil)
-                try await writer.write(buffer: &buffer)
-                let isEmpty = buffer.isEmpty
-                #expect(isEmpty)
+            guard let received = try await input.receive() else {
+                Issue.record("Missing first message")
+                return
             }
+            var writer = output
             var batch = UniqueArray<NIOHTTPServer.WebSocketMessage>()
+            batch.append(received.message)
+            try await writer.write(buffer: &batch)
+            let drained = batch.isEmpty
+            #expect(drained)
+            let reader = received.remaining()
             batch.append(.text("two"))
             batch.append(.binary([]))
             try await writer.finish(buffer: &batch, finalElement: ())
@@ -68,26 +70,12 @@ struct WebSocketLifetimeTests {
     }
 
     @available(anyAppleOS 27.0, *)
-    @Test("AsyncReader delivers Close once and rejects another read", .timeLimit(.minutes(1)))
-    func readAfterClose() async throws {
+    @Test("A terminal pull returns neither a message nor a reader", .timeLimit(.minutes(1)))
+    func terminalPull() async throws {
         try await Self.withWebSocket(configuration: .init()) { _, input, output in
-            var reader = input
             try await output.close()
-            try await reader.read { buffer, close in
-                let empty = buffer.isEmpty
-                #expect(empty)
-                #expect(close?.code == 1000)
-            }
-            // The generic AsyncReader requirement is mutating. Only the consuming APIs
-            // rule out this second call at compile time.
-            do throws(EitherError<any Error, Never>) {
-                try await reader.read { _, _ in }
-                Issue.record("A read after Close succeeded")
-            } catch {
-                switch error {
-                case .first(let failure):
-                    #expect(failure as? NIOHTTPServer.WebSocketError == .closed)
-                }
+            if let _ = try await input.receive() {
+                Issue.record("Close produced another reader")
             }
         } onExit: { error in
             #expect(error == nil)
@@ -160,7 +148,7 @@ struct WebSocketLifetimeTests {
                         }
                     }
                     // The channel admits a whole batch even if it exceeds the high watermark.
-                    // The socket still enforces its encoded frame limit and acknowledges each write.
+                    // The socket still enforces its message limit and acknowledges each write.
                     var forwarded = 0
                     while forwarded < 6 {
                         try await channel.read { buffer, _ in
@@ -552,9 +540,9 @@ struct WebSocketLifetimeTests {
             for await _ in hold {}
             // Retaining the reader after timeout must not retain the backlog.
             do {
-                var message: NIOHTTPServer.WebSocketMessage?
-                _ = try await messages.receive(into: &message)
-                #expect(message == nil, "A queued message survived the timeout")
+                if let _ = try await messages.receive() {
+                    Issue.record("A queued message survived the timeout")
+                }
             } catch {
                 #expect(error as? NIOHTTPServer.WebSocketError == .abnormalClosure)
             }
