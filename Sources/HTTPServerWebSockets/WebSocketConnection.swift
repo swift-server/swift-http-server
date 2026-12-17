@@ -76,8 +76,6 @@ extension NIOHTTPServer {
                 stream: AsyncStream<ContinuousClock.Instant>,
                 continuation: AsyncStream<ContinuousClock.Instant>.Continuation
             )?
-        private let claimed = Mutex(false)
-        private let reading = Mutex(false)
 
         init(
             configuration: WebSocketConfiguration,
@@ -99,23 +97,7 @@ extension NIOHTTPServer {
             self.output.withLock { $0.peerClose }
         }
 
-        func claimReader() -> Bool {
-            self.claimed.withLock {
-                guard !$0 else { return false }
-                $0 = true
-                return true
-            }
-        }
-
         func nextMessage() async throws -> WebSocketMessage? {
-            guard
-                self.reading.withLock({ busy in
-                    guard !busy else { return false }
-                    busy = true
-                    return true
-                })
-            else { throw WebSocketError.concurrentRead }
-            defer { self.reading.withLock { $0 = false } }
             self.demand?.continuation.yield(())
             return try await self.inbox.take()
         }
@@ -129,7 +111,8 @@ extension NIOHTTPServer {
         func run<Result>(
             reader: consuming sending UpgradedReader,
             writer: consuming sending UpgradedWriter,
-            _ body: (WebSocketInbound, WebSocketOutbound) async throws -> Result
+            subprotocol: String?,
+            _ body: (consuming WebSocketInbound, consuming WebSocketOutbound) async throws -> Result
         ) async throws -> UpgradeCompletion<Swift.Result<Result, any Error>> {
             try await writer.withConcurrentIO(
                 reader: reader,
@@ -145,7 +128,11 @@ extension NIOHTTPServer {
                     group.addTask { try await self.enforceWriteTimeout(deadlines.stream) }
                 }
                 do {
-                    let result = try await body(WebSocketInbound(connection: self), WebSocketOutbound(connection: self))
+                    let scope = WebSocketScope()
+                    let result = try await body(
+                        WebSocketInbound(connection: self, scope: scope),
+                        WebSocketOutbound(connection: self, subprotocol: subprotocol, scope: scope)
+                    )
                     try? await self.sendClose(code: .normalClosure, reason: "")
                     return .success(result)
                 } catch {

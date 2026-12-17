@@ -37,7 +37,7 @@ extension NIOHTTPServer {
     ///     return try await responseSender.sendAndFinish(HTTPResponse(status: .badRequest), buffer: &empty)
     /// }
     /// try await responseSender.acceptWebSocketUpgrade(upgrade, reader: reader) { inbound, outbound in
-    ///     for try await message in inbound {
+    ///     try await inbound.forEachMessage { message in
     ///         try await outbound.send(message)
     ///     }
     /// }

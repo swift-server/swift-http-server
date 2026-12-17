@@ -12,6 +12,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+import BasicContainers
 import HTTPAPIs
 import HTTPServerWebSockets
 import HTTPTypes
@@ -31,6 +32,106 @@ import Testing
 @Suite
 struct WebSocketLifetimeTests {
     @available(anyAppleOS 27.0, *)
+    @Test("AsyncStreaming forwards whole messages and a final batch before Close", .timeLimit(.minutes(1)))
+    func finalBatch() async throws {
+        try await Self.withWebSocket(configuration: .init()) { _, input, output in
+            var reader = input
+            var writer = output
+            try await reader.read { buffer, close in
+                #expect(close == nil)
+                try await writer.write(buffer: &buffer)
+                let isEmpty = buffer.isEmpty
+                #expect(isEmpty)
+            }
+            var batch = UniqueArray<NIOHTTPServer.WebSocketMessage>()
+            batch.append(.text("two"))
+            batch.append(.binary([]))
+            try await writer.finish(buffer: &batch, finalElement: ())
+            let isEmpty = batch.isEmpty
+            #expect(isEmpty)
+            let close = try await reader.forEachMessage { _ in Issue.record("Unexpected message") }
+            #expect(close.code == 1000)
+        } onExit: { error in
+            #expect(error == nil)
+        } body: { _, inbound, outbound in
+            try await outbound.write(Self.clientFrame(opcode: 0x1, Array("one".utf8)))
+            let frames = try await Self.answerClose(inbound, outbound)
+            #expect(
+                frames == [
+                    .init(opcode: 1, payload: Array("one".utf8)),
+                    .init(opcode: 1, payload: Array("two".utf8)),
+                    .init(opcode: 2, payload: []),
+                    .init(opcode: 8, payload: [3, 232]),
+                ]
+            )
+        }
+    }
+
+    @available(anyAppleOS 27.0, *)
+    private static func answerClose(
+        _ inbound: NIOAsyncChannelInboundStream<HTTP2Frame.FramePayload>,
+        _ outbound: Frames
+    ) async throws -> [ServerFrames.Frame] {
+        var frames = ServerFrames()
+        var answered = false
+        for try await payload in inbound {
+            if case .rstStream = payload { Issue.record("Unexpected reset") }
+            guard case .data(let data) = payload else { continue }
+            frames.append(data)
+            if !answered, frames.all().last?.opcode == 0x8 {
+                answered = true
+                try await outbound.write(Self.clientFrame(opcode: 0x8, [3, 232]))
+                try await outbound.write(.data(.init(data: .byteBuffer(ByteBuffer()), endStream: true)))
+            }
+            if data.endStream { break }
+        }
+        return frames.all()
+    }
+
+    @available(anyAppleOS 27.0, *)
+    @Test("Two channel sources feed a single WebSocket writer", .timeLimit(.minutes(1)))
+    func channelProducers() async throws {
+        typealias Messages = MultiProducerSingleConsumerAsyncChannel<NIOHTTPServer.WebSocketMessage, Void, Never>
+        try await Self.withWebSocket(configuration: .init()) { _, _, output in
+            var socket = output
+            try await Messages.withChannel(backpressureStrategy: .watermark(low: 1, high: 2)) { channel, source in
+                var channel = channel
+                var source = source
+                try await withThrowingTaskGroup(of: Void.self) { group in
+                    for name in ["left", "right"] {
+                        var writer = source.clone()
+                        group.addTask {
+                            var batch = UniqueArray<NIOHTTPServer.WebSocketMessage>()
+                            for index in 0..<3 { batch.append(.text("\(name)\(index)")) }
+                            try await writer.write(buffer: &batch)
+                        }
+                    }
+                    // The channel admits a whole batch even if it exceeds the high watermark.
+                    // The socket still enforces its encoded frame limit and acknowledges each write.
+                    var forwarded = 0
+                    while forwarded < 6 {
+                        try await channel.read { buffer, _ in
+                            forwarded += buffer.count
+                            try await socket.write(buffer: &buffer)
+                        }
+                    }
+                    try await group.waitForAll()
+                }
+                source.finish()
+            }
+        } onExit: { error in
+            #expect(error == nil)
+        } body: { _, inbound, outbound in
+            let frames = try await Self.answerClose(inbound, outbound)
+            let texts = frames.filter { $0.opcode == 1 }.map { String(decoding: $0.payload, as: UTF8.self) }
+            #expect(texts.filter { $0.hasPrefix("left") } == ["left0", "left1", "left2"])
+            #expect(texts.filter { $0.hasPrefix("right") } == ["right0", "right1", "right2"])
+            #expect(frames.count == 7)
+            #expect(frames.last == .init(opcode: 8, payload: [3, 232]))
+        }
+    }
+
+    @available(anyAppleOS 27.0, *)
     @Test("A stalled consumer applies count and byte backpressure", .timeLimit(.minutes(1)), arguments: [false, true])
     func stalledConsumer(largeMessages: Bool) async throws {
         let messageCount = largeMessages ? 8 : 256
@@ -44,12 +145,12 @@ struct WebSocketLifetimeTests {
             // The route is busy with something else while the peer sends far more than the WebSocket buffers.
             for await _ in hold { break }
             var count = 0
-            for try await message in inbound {
+            try await inbound.forEachMessage { message in
                 guard case .binary(let bytes) = message, bytes.count == messageSize,
                     Int(bytes[0]) << 8 | Int(bytes[1]) == count
                 else {
                     Issue.record("Message \(count) arrived out of order or damaged")
-                    break
+                    return
                 }
                 count += 1
             }
@@ -268,7 +369,7 @@ struct WebSocketLifetimeTests {
         let (outcomes, outcome) = AsyncStream.makeStream(of: Bool.self)
         try await Self.withWebSocket(configuration: .init()) { _, inbound, _ in
             if !afterClose {
-                for try await _ in inbound {}
+                _ = try await inbound.forEachMessage { _ in }
             }
         } onExit: { error in
             outcome.yield(error == nil)
@@ -374,10 +475,10 @@ struct WebSocketLifetimeTests {
         let size = configuration.maxMessageSize
         try await Self.withWebSocket(configuration: configuration) { _, messages, _ in
             for await _ in hold {}
-            // Retaining the sequence after timeout must not retain the backlog.
-            var iterator = messages.makeAsyncIterator()
+            // Retaining the reader after timeout must not retain the backlog.
             do {
-                let message = try await iterator.next()
+                var message: NIOHTTPServer.WebSocketMessage?
+                _ = try await messages.receive(into: &message)
                 #expect(message == nil, "A queued message survived the timeout")
             } catch {
                 #expect(error as? NIOHTTPServer.WebSocketError == .abnormalClosure)
@@ -411,7 +512,7 @@ struct WebSocketLifetimeTests {
             while sent < 512 {
                 let start = ContinuousClock.now
                 do {
-                    try await outbound.send(binary: block)
+                    try await outbound.send(block)
                 } catch {
                     result.yield((sent, start.duration(to: .now)))
                     throw error
@@ -435,28 +536,34 @@ struct WebSocketLifetimeTests {
     @Test("The close timeout wakes a send that flow control is holding", .timeLimit(.minutes(1)))
     func closeTimeoutWakesBlockedSend() async throws {
         let (results, result) = AsyncStream.makeStream(of: (sent: Int, waited: Duration).self)
-        try await Self.withWebSocket(configuration: .init(closeTimeout: .milliseconds(200))) { channel, _, outbound in
+        try await Self.withWebSocket(configuration: .init(closeTimeout: .milliseconds(200))) {
+            channel,
+            input,
+            outbound in
             let sent = NIOLockedValueBox(0)
-            var closedAt: ContinuousClock.Instant?
+            let closeTime = NIOLockedValueBox<ContinuousClock.Instant?>(nil)
             defer {
+                let closedAt = closeTime.withLockedValue { $0 }
                 result.yield((sent.withLockedValue { $0 }, closedAt.map { $0.duration(to: .now) } ?? .zero))
             }
-            try await withThrowingTaskGroup(of: Void.self) { group in
-                group.addTask {
-                    let block = [UInt8](repeating: 42, count: 32 << 10)
-                    for _ in 0..<512 {
-                        try await outbound.send(binary: block)
-                        sent.withLockedValue { $0 += 1 }
-                        try await channel.eventLoop.submit {}.get()
+            try await input.run(
+                with: outbound,
+                receiving: { _, _ in
+                    _ = try await Self.waitUntilHeldBack(channel) { sent.withLockedValue { $0 } }
+                    closeTime.withLockedValue { $0 = .now }
+                    // Returning starts Close even with a blocked send in the other child.
+                },
+                sending: [
+                    { output in
+                        let block = [UInt8](repeating: 42, count: 32 << 10)
+                        for _ in 0..<512 {
+                            try await output.send(block)
+                            sent.withLockedValue { $0 += 1 }
+                            try await channel.eventLoop.submit {}.get()
+                        }
                     }
-                }
-                // Wait for the peer, which reads nothing, to stop the sends.
-                _ = try await Self.waitUntilHeldBack(channel) { sent.withLockedValue { $0 } }
-                closedAt = .now
-                // The Close frame is queued behind the send that cannot make progress.
-                try? await outbound.close()
-                try await group.waitForAll()
-            }
+                ]
+            )
         } onExit: { _ in
             result.finish()
         } body: { _, _, _ in
@@ -486,7 +593,7 @@ extension WebSocketLifetimeTests {
         configuration: NIOHTTPServer.WebSocketConfiguration,
         route:
             @escaping @Sendable (
-                any Channel, NIOHTTPServer.WebSocketInbound, NIOHTTPServer.WebSocketOutbound
+                any Channel, consuming NIOHTTPServer.WebSocketInbound, consuming NIOHTTPServer.WebSocketOutbound
             ) async throws -> Void,
         onExit: @escaping @Sendable ((any Error)?) -> Void,
         body: (any Channel, NIOAsyncChannelInboundStream<HTTP2Frame.FramePayload>, Frames) async throws -> Void

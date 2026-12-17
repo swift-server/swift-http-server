@@ -148,7 +148,7 @@ extension NIOHTTPServer {
         }
 
         /// A route may remain busy after the transport has been aborted. Release stored payloads
-        /// without waiting for that route to resume or for it to drop its inbound sequence.
+        /// without waiting for that route to resume or for it to drop its reader.
         func discardOnTimeout() {
             self.stopAccepting()
             self.state.withLock { state in

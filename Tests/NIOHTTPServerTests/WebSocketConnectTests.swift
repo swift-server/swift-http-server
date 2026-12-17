@@ -120,9 +120,11 @@ struct WebSocketConnectTests {
                     NIOHTTPServer.WebSocketUpgradeRequest(request, httpVersion: context.httpVersion)
                 )
                 try await sender.acceptWebSocketUpgrade(handshake, reader: reader) { inbound, outbound in
-                    for try await message in inbound {
-                        try await outbound.send(message)
+                    var writer = outbound
+                    let close = try await inbound.forEachBuffer { batch in
+                        try await writer.write(buffer: &batch)
                     }
+                    #expect(close?.code == .normalClosure)
                     // The peer initiates Close and waits for us to finish the stream before releasing the route.
                     for await _ in hold {}
                 }
@@ -205,13 +207,13 @@ extension WebSocketConnectTests {
                 ) { inbound, outbound in
                     // Both payloads require a four-byte header. Only 126 bytes fit.
                     await #expect(throws: NIOHTTPServer.WebSocketError.bufferFull) {
-                        try await outbound.send(text: String(repeating: "x", count: 127))
+                        try await outbound.send(String(repeating: "x", count: 127))
                     }
                     await #expect(throws: NIOHTTPServer.WebSocketError.bufferFull) {
-                        try await outbound.send(binary: repeatElement(UInt8(42), count: 127))
+                        try await outbound.send(repeatElement(UInt8(42), count: 127))
                     }
-                    try await outbound.send(binary: repeatElement(UInt8(42), count: 126))
-                    for try await _ in inbound {}
+                    try await outbound.send(repeatElement(UInt8(42), count: 126))
+                    _ = try await inbound.forEachMessage { _ in }
                 }
             }
         ) { _, inbound, outbound in
@@ -254,7 +256,7 @@ extension WebSocketConnectTests {
                     NIOHTTPServer.WebSocketUpgradeRequest(request, httpVersion: context.httpVersion)
                 )
                 try await sender.acceptWebSocketUpgrade(handshake, reader: reader) { inbound, _ in
-                    for try await _ in inbound {}
+                    _ = try await inbound.forEachMessage { _ in }
                 }
             }
         ) { _, connection in

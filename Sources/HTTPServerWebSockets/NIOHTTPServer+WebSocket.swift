@@ -12,89 +12,214 @@
 //
 //===----------------------------------------------------------------------===//
 
-import HTTPAPIs
+public import BasicContainers
+public import HTTPAPIs
 public import NIOHTTPServer
 
 @available(anyAppleOS 27.0, *)
 extension NIOHTTPServer {
-    /// The messages a WebSocket peer sends.
-    ///
-    /// Iteration ends when the peer closes the WebSocket, and throws if the peer breaks the protocol or goes away
-    /// without closing. Only one iterator can consume them.
-    ///
-    /// By default, each call to `next()` requests one message. Keep iterating after each reply so the reader
-    /// can process Ping and Close. Starting a local Close also releases a reader waiting for demand.
-    /// Enable ``NIOHTTPServer/WebSocketConfiguration/readAhead`` to process frames between reads.
-    public struct WebSocketInbound: AsyncSequence, Sendable {
-        public typealias Element = WebSocketMessage
+    /// A lifetime anchor created for each invocation of the upgrade handler or one of its children.
+    struct WebSocketScope {}
 
-        let connection: WebSocketConnection
+    /// The single reader for this socket. Each read requests one complete message, including empty
+    /// text and binary messages. The terminal read contains the peer's Close frame and no message.
+    public struct WebSocketInbound: AsyncReader, Sendable, ~Copyable, ~Escapable {
+        public typealias ReadElement = WebSocketMessage
+        public typealias Buffer = UniqueArray<WebSocketMessage>
+        public typealias ReadFailure = any Error
+        public typealias FinalElement = WebSocketCloseFrame
 
-        public struct AsyncIterator: AsyncIteratorProtocol {
-            let connection: WebSocketConnection
+        fileprivate let connection: WebSocketConnection
+        private var buffer = Buffer()
+        private var ended = false
 
-            let ownsReader: Bool
+        @_lifetime(borrow scope)
+        init(connection: WebSocketConnection, scope: borrowing WebSocketScope) {
+            self.connection = connection
+        }
 
-            public mutating func next() async throws -> WebSocketMessage? {
-                guard self.ownsReader else { throw WebSocketError.concurrentRead }
-                return try await self.connection.nextMessage()
+        public mutating func read<Result: ~Copyable, Failure: Error>(
+            body: (inout Buffer, consuming FinalElement?) async throws(Failure) -> Result
+        ) async throws(EitherError<ReadFailure, Failure>) -> Result {
+            guard !self.ended else { throw .first(WebSocketError.closed) }
+            self.buffer.removeAll()
+            let close: WebSocketCloseFrame?
+            do {
+                if let message = try await self.connection.nextMessage() {
+                    self.buffer.append(message)
+                    close = nil
+                } else {
+                    self.ended = true
+                    guard let frame = self.connection.peerClose else { throw WebSocketError.abnormalClosure }
+                    close = frame
+                }
+            } catch {
+                self.ended = true
+                throw .first(error)
+            }
+            do {
+                return try await body(&self.buffer, close)
+            } catch {
+                throw .second(error)
             }
         }
 
-        public func makeAsyncIterator() -> AsyncIterator {
-            AsyncIterator(connection: self.connection, ownsReader: self.connection.claimReader())
+        /// Process messages in wire order until the peer closes. The traversal consumes this reader.
+        /// With read-ahead disabled the next message is requested only after the callback returns.
+        @discardableResult
+        public consuming func forEachMessage(
+            _ body: (WebSocketMessage) async throws -> Void
+        ) async throws -> WebSocketCloseFrame {
+            do {
+                if let close = try await self.forEachBuffer(body: { buffer in
+                    while !buffer.isEmpty { try await body(buffer.removeFirst()) }
+                }) {
+                    return close
+                }
+            } catch {
+                try error.unwrap()
+            }
+            throw WebSocketError.abnormalClosure
         }
 
-        /// What the peer said when it closed the WebSocket, or `nil` if it has not closed it.
-        public var closeFrame: WebSocketCloseFrame? {
-            self.connection.peerClose
+        /// Transfer the reader to the next step only when there was a message. EOF consumes it.
+        @_lifetime(copy self)
+        public consuming func receive(into message: inout WebSocketMessage?) async throws -> Self? {
+            do {
+                message = try await self.read { buffer, _ in
+                    buffer.isEmpty ? nil : buffer.removeFirst()
+                }
+            } catch {
+                try error.unwrap()
+            }
+            guard message != nil else { return nil }
+            return self
+        }
+
+        /// Hand both directions to a group with exactly one reader and any number of producers.
+        /// The first operation to finish or throw ends the session. Cancel and join the other
+        /// operations before returning. Each send still waits for its own transport write.
+        public consuming func run(
+            with output: consuming WebSocketOutbound,
+            receiving: @escaping @Sendable (consuming WebSocketInbound, consuming WebSocketSender) async throws -> Void,
+            sending: [@Sendable (consuming WebSocketSender) async throws -> Void]
+        ) async throws {
+            let connection = self.connection
+            guard !self.ended, connection === output.sender.connection else { throw WebSocketError.closed }
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    let scope = WebSocketScope()
+                    try await receiving(
+                        WebSocketInbound(connection: connection, scope: scope),
+                        WebSocketSender(connection: connection, scope: scope)
+                    )
+                }
+                for producer in sending {
+                    group.addTask {
+                        let scope = WebSocketScope()
+                        try await producer(WebSocketSender(connection: connection, scope: scope))
+                    }
+                }
+                // A write already in flight may be blocked by transport flow control. Start
+                // the closing deadline before joining the sender that is waiting for it.
+                do {
+                    try await group.next()
+                } catch {
+                    group.cancelAll()
+                    try? await connection.sendClose(
+                        code: error is CancellationError ? .goingAway : .internalError,
+                        reason: ""
+                    )
+                    throw error
+                }
+                group.cancelAll()
+                try? await connection.sendClose(code: .normalClosure, reason: "")
+            }
         }
     }
 
-    /// Sends messages to a WebSocket peer.
-    ///
-    /// Concurrent sends are serialized in enqueue order. Success means the underlying async writer
-    /// accepted the frame. Up to 32 frames can be queued within the configured byte limit
-    /// (4 MiB by default), with room reserved for Close.
-    public struct WebSocketOutbound: Sendable {
-        let connection: WebSocketConnection
+    /// Send-only access for a structured child. Only the owner can explicitly close the socket.
+    public struct WebSocketSender: Sendable, ~Copyable, ~Escapable {
+        fileprivate let connection: WebSocketConnection
 
-        /// Sends a text message.
-        public func send(text: String) async throws {
-            try await self.connection.send(text: text)
+        @_lifetime(borrow scope)
+        fileprivate init(connection: WebSocketConnection, scope: borrowing WebSocketScope) {
+            self.connection = connection
         }
 
-        /// Sends a binary message.
-        public func send(binary: some Collection<UInt8>) async throws {
-            try await self.connection.send(binary: binary)
-        }
-
-        /// Sends a message.
-        public func send(_ message: WebSocketMessage) async throws {
+        public borrowing func send(_ message: WebSocketMessage) async throws {
             switch message {
-            case .text(let text): try await self.connection.send(text: text)
-            case .binary(let bytes): try await self.connection.send(binary: bytes)
+            case .text(let text): try await self.send(text)
+            case .binary(let bytes): try await self.send(bytes)
             }
         }
 
-        /// Sends a Ping, which the peer answers with a Pong.
-        ///
-        /// - Parameter payload: Up to 125 bytes for the peer to echo back.
-        public func ping(_ payload: some Collection<UInt8> = [UInt8]()) async throws {
-            try await self.connection.sendPing(payload)
+        public borrowing func send(_ text: String) async throws {
+            try await self.connection.send(text: text)
         }
 
-        /// Starts closing the WebSocket by sending a Close frame.
-        ///
-        /// No further application data can be sent. The peer answers with a Close frame of its own, which is what ends
-        /// iteration of the inbound messages. Closing a WebSocket that is already closing does nothing.
-        ///
-        /// A handler does not have to call this: returning from it closes the WebSocket with `1000`.
-        public func close(code: WebSocketCloseCode = .normalClosure, reason: String = "") async throws {
+        public borrowing func send(_ bytes: some Collection<UInt8>) async throws {
+            try await self.connection.send(binary: bytes)
+        }
+
+        public borrowing func ping(_ payload: some Collection<UInt8> = [UInt8]()) async throws {
+            try await self.connection.sendPing(payload)
+        }
+    }
+
+    /// The sole owner of local Close. Returning from the handler also closes an open socket.
+    public struct WebSocketOutbound: CallerAsyncWriter, Sendable, ~Copyable, ~Escapable {
+        public typealias WriteElement = WebSocketMessage
+        public typealias WriteFailure = any Error
+        public typealias FinalElement = Void
+
+        fileprivate let sender: WebSocketSender
+        public let subprotocol: String?
+
+        @_lifetime(borrow scope)
+        init(connection: WebSocketConnection, subprotocol: String?, scope: borrowing WebSocketScope) {
+            self.sender = WebSocketSender(connection: connection, scope: scope)
+            self.subprotocol = subprotocol
+        }
+
+        public borrowing func send(_ message: WebSocketMessage) async throws {
+            try await self.sender.send(message)
+        }
+
+        public borrowing func send(_ text: String) async throws {
+            try await self.sender.send(text)
+        }
+
+        public borrowing func send(_ bytes: some Collection<UInt8>) async throws {
+            try await self.sender.send(bytes)
+        }
+
+        public borrowing func ping(_ payload: some Collection<UInt8> = [UInt8]()) async throws {
+            try await self.sender.ping(payload)
+        }
+
+        /// Write a batch in order. Each element remains a separate WebSocket message.
+        public mutating func write<Buffer: RangeReplaceableContainer<WriteElement> & ~Copyable>(
+            buffer: inout Buffer
+        ) async throws where Buffer.Element: ~Copyable {
+            var messages = buffer.consumeAll()
+            while let message = messages.next() { try await self.send(message) }
+        }
+
+        public consuming func finish<Buffer: RangeReplaceableContainer<WriteElement> & ~Copyable>(
+            buffer: inout Buffer,
+            finalElement: consuming Void
+        ) async throws where Buffer.Element: ~Copyable {
+            try await self.write(buffer: &buffer)
+            try await self.close()
+        }
+
+        /// Start a closing handshake. Consumes the writer even if the supplied frame is invalid.
+        public consuming func close(code: WebSocketCloseCode = .normalClosure, reason: String = "") async throws {
             do {
-                try await self.connection.sendClose(code: code, reason: reason)
+                try await self.sender.connection.sendClose(code: code, reason: reason)
             } catch let error as WebSocketError where error == .closed {
-                // Already closing, which is what was asked for.
+                // The peer or shutdown may already have initiated Close.
             }
         }
     }
@@ -121,7 +246,8 @@ extension NIOHTTPServer.ResponseSender {
         subprotocol: String? = nil,
         reader: consuming sending NIOHTTPServer.Reader,
         configuration: NIOHTTPServer.WebSocketConfiguration = .init(),
-        _ body: (NIOHTTPServer.WebSocketInbound, NIOHTTPServer.WebSocketOutbound) async throws -> Result
+        _ body: (consuming NIOHTTPServer.WebSocketInbound, consuming NIOHTTPServer.WebSocketOutbound) async throws ->
+            Result
     ) async throws -> Result {
         try await self.acceptWebSocketUpgrade(
             response: upgrade.response(subprotocol: subprotocol, configuration: configuration),
@@ -147,7 +273,8 @@ extension NIOHTTPServer.ResponseSender {
         response: HTTPResponse,
         reader: consuming sending NIOHTTPServer.Reader,
         configuration: NIOHTTPServer.WebSocketConfiguration = .init(),
-        _ body: (NIOHTTPServer.WebSocketInbound, NIOHTTPServer.WebSocketOutbound) async throws -> Result
+        _ body: (consuming NIOHTTPServer.WebSocketInbound, consuming NIOHTTPServer.WebSocketOutbound) async throws ->
+            Result
     ) async throws -> Result {
         guard let context = self.protocolSwitchRequest,
             let offer = NIOHTTPServer.WebSocketUpgradeRequest(context.request, httpVersion: context.version),
@@ -178,7 +305,7 @@ extension NIOHTTPServer.ResponseSender {
             )
             // A route error comes back as a value, after a clean 1011 exchange, so that it does not reset the stream.
             // What `run` throws is the WebSocket itself failing, and letting that out of here is what resets it.
-            return try await connection.run(reader: upgradedReader, writer: upgradedWriter, body)
+            return try await connection.run(reader: upgradedReader, writer: upgradedWriter, subprotocol: selected, body)
         }
         return try outcome.get()
     }

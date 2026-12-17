@@ -137,7 +137,6 @@ extension NIOHTTPServer {
             case closed
             case abnormalClosure
             case invalidControlFrame, bufferFull
-            case concurrentRead
             case protocolViolation
             case invalidPayloadData
             case messageTooBig
@@ -151,10 +150,9 @@ extension NIOHTTPServer {
         /// The connection ended without the peer sending a Close frame.
         public static let abnormalClosure = Self(kind: .abnormalClosure)
 
-        /// Two tasks tried to read messages at once. A WebSocket has a single reader.
+        /// The pending encoded frames would exceed the configured queue limit.
         public static let bufferFull = Self(kind: .bufferFull)
         public static let invalidControlFrame = Self(kind: .invalidControlFrame)
-        public static let concurrentRead = Self(kind: .concurrentRead)
 
         /// The peer broke the WebSocket protocol.
         public static let protocolViolation = Self(kind: .protocolViolation)
@@ -171,7 +169,7 @@ extension NIOHTTPServer {
             case .protocolViolation: .protocolError
             case .invalidPayloadData: .invalidPayloadData
             case .messageTooBig: .messageTooBig
-            case .closed, .abnormalClosure, .concurrentRead, .bufferFull, .invalidControlFrame: nil
+            case .closed, .abnormalClosure, .bufferFull, .invalidControlFrame: nil
             }
         }
 
@@ -192,7 +190,6 @@ extension NIOHTTPServer {
             case .bufferFull: "WebSocket buffer limit exceeded"
             case .closed: "The WebSocket is closed"
             case .abnormalClosure: "The connection ended without a Close frame"
-            case .concurrentRead: "The WebSocket is already being read by another task"
             case .protocolViolation: "The peer broke the WebSocket protocol"
             case .invalidPayloadData: "The peer sent a payload that does not match its type"
             case .messageTooBig: "The peer sent a message that is too large"
