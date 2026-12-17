@@ -331,6 +331,17 @@ extension NIOHTTPServer {
             _ body: (inout ThrowingDiscardingTaskGroup<any Error>) async throws -> Result
         ) async throws -> UpgradeCompletion<Result> {
             guard reader.storage.control === self.control else { throw ProtocolSwitchError.requestStreamUnavailable }
+            let result = try await self.runConcurrentIO(reader: reader, read: read, write: write, body)
+            return UpgradeCompletion(self, result)
+        }
+
+        // End the task group's borrow of the writer before consuming it for the completion.
+        private borrowing func runConcurrentIO<Result>(
+            reader: consuming sending UpgradedReader,
+            read: @escaping @Sendable (consuming UpgradedReader) async throws -> Void,
+            write: @escaping @Sendable (inout UpgradedWriter) async throws -> Void,
+            _ body: (inout ThrowingDiscardingTaskGroup<any Error>) async throws -> Result
+        ) async throws -> Result {
             // Only the server transfers the iterator. Each public view is bound to its own child task.
             let storage = Mutex<ReaderStorage?>(reader.storage)
             let control = self.control
@@ -340,7 +351,7 @@ extension NIOHTTPServer {
             #endif
             let readerDone = AsyncStream<Void>.makeStream()
             let finished = AsyncStream<Void>.makeStream()
-            let value = try await withThrowingDiscardingTaskGroup(returning: Result.self) { group in
+            return try await withThrowingDiscardingTaskGroup(returning: Result.self) { group in
                 group.addTask {
                     defer { readerDone.continuation.finish() }
                     let token = Scope()
@@ -378,7 +389,6 @@ extension NIOHTTPServer {
                 for await _ in finished.stream {}
                 return result
             }
-            return UpgradeCompletion(self, value)
         }
 
         /// Tears the exchange down now, instead of ending it in order as `finish` does: the connection is closed
