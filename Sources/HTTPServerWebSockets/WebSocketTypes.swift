@@ -115,6 +115,26 @@ extension NIOHTTPServer {
         /// long again for the transport to end in order.
         public var closeTimeout: Duration
 
+        /// Invalid local configuration is independent of the peer's opening handshake.
+        public enum InvalidSetting: String, Error, Sendable, CustomStringConvertible {
+            case maxMessageSize, maxInboundBufferSize, maxOutboundBufferSize
+            case readIdleTimeout, writeTimeout, pingInterval, pongTimeout, closeTimeout
+
+            public var description: String { "Invalid WebSocket configuration for \(self.rawValue)" }
+        }
+
+        /// Check settings at startup, before consuming a response sender.
+        public func validate() throws(InvalidSetting) {
+            guard self.maxMessageSize >= 0 else { throw .maxMessageSize }
+            guard self.maxInboundBufferSize >= self.maxMessageSize else { throw .maxInboundBufferSize }
+            guard self.maxOutboundBufferSize >= 127 else { throw .maxOutboundBufferSize }
+            if let timeout = self.readIdleTimeout, timeout <= .zero { throw .readIdleTimeout }
+            if let timeout = self.writeTimeout, timeout <= .zero { throw .writeTimeout }
+            if let interval = self.pingInterval, interval <= .zero { throw .pingInterval }
+            guard self.pongTimeout > .zero else { throw .pongTimeout }
+            guard self.closeTimeout > .zero else { throw .closeTimeout }
+        }
+
         public init(
             maxMessageSize: Int = 1 << 20,
             maxOutboundBufferSize: Int = 4 << 20,

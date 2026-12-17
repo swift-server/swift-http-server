@@ -286,15 +286,9 @@ extension NIOHTTPServer.ResponseSender {
         _ body: (consuming NIOHTTPServer.WebSocketInbound, consuming NIOHTTPServer.WebSocketOutbound) async throws ->
             Result
     ) async throws -> Result {
+        try configuration.validate()
         guard let context = self.protocolSwitchRequest,
-            let offer = NIOHTTPServer.WebSocketUpgradeRequest(context.request, httpVersion: context.version),
-            configuration.maxMessageSize >= 0, configuration.maxOutboundBufferSize >= 127,
-            configuration.maxInboundBufferSize >= 0,
-            configuration.maxInboundBufferSize >= configuration.maxMessageSize,
-            configuration.pingInterval.map({ $0 > .zero }) ?? true, configuration.pongTimeout > .zero,
-            configuration.readIdleTimeout.map({ $0 > .zero }) ?? true,
-            configuration.writeTimeout.map({ $0 > .zero }) ?? true,
-            configuration.closeTimeout > .zero
+            let offer = NIOHTTPServer.WebSocketUpgradeRequest(context.request, httpVersion: context.version)
         else { throw ProtocolSwitchError.invalidHandshake }
         let selected = response.headerFields[.secWebSocketProtocol]
         if let selected, !offer.subprotocols.contains(selected) { throw ProtocolSwitchError.invalidHandshake }

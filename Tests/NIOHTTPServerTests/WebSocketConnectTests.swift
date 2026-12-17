@@ -31,6 +31,27 @@ import NIOHTTP3
 @Suite
 struct WebSocketConnectTests {
     @available(anyAppleOS 27.0, *)
+    @Test("Configuration errors identify the local setting before accepting any request")
+    func validateSettings() throws {
+        typealias Settings = NIOHTTPServer.WebSocketConfiguration
+        var settings = Settings(maxMessageSize: 16 << 20)
+        try settings.validate()
+        settings.maxInboundBufferSize = 1024
+        #expect(throws: Settings.InvalidSetting.maxInboundBufferSize) { try settings.validate() }
+        settings = Settings(maxOutboundBufferSize: 126)
+        #expect(throws: Settings.InvalidSetting.maxOutboundBufferSize) { try settings.validate() }
+        settings = Settings()
+        settings.pingInterval = .zero
+        #expect(throws: Settings.InvalidSetting.pingInterval) { try settings.validate() }
+        settings.pingInterval = .seconds(1)
+        settings.pongTimeout = .zero
+        #expect(throws: Settings.InvalidSetting.pongTimeout) { try settings.validate() }
+        settings.pongTimeout = .seconds(1)
+        settings.readIdleTimeout = .seconds(-1)
+        #expect(throws: Settings.InvalidSetting.readIdleTimeout) { try settings.validate() }
+    }
+
+    @available(anyAppleOS 27.0, *)
     @Test("Extended CONNECT negotiates only compatible permessage-deflate offers")
     func deflateOffers() throws {
         var configuration = NIOHTTPServer.WebSocketConfiguration()
