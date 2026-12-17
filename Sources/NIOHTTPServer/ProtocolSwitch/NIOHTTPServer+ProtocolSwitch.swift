@@ -189,11 +189,11 @@ extension NIOHTTPServer {
         let control: TunnelControl
 
         init(
-            iterator: consuming sending NIOAsyncChannelInboundStream<HTTPRequestPart>.AsyncIterator,
+            iterator: consuming Disconnected<Reader.Iterator>,
             control: TunnelControl
         ) {
             self.control = control
-            self.iterator = iterator
+            self.iterator = iterator.take()
         }
 
         mutating func read(into buffer: inout UpgradedReader.Buffer) async throws -> Bool {
@@ -489,7 +489,7 @@ extension NIOHTTPServer.ResponseSender {
         let datagramInput = reader.datagramStreamFuture
         let datagramOutput = self.datagramStreamFuture
         #endif
-        let iterator: NIOHTTPServer.Reader.Iterator
+        var transferred: Disconnected<NIOHTTPServer.Reader.Iterator>?
         switch context.kind {
         case .http1Upgrade:
             guard response.status == .switchingProtocols else {
@@ -506,9 +506,9 @@ extension NIOHTTPServer.ResponseSender {
             // The request has to be over before the connection changes hands. A handler that already read it to
             // the end has released the iterator back to the exchange, so that is the other place to find it.
             if let relinquished = try await reader.relinquishIterator(waitingForRequestEnd: true) {
-                iterator = relinquished
+                transferred = consume relinquished
             } else if let released = self.exchangeState.takeRequestIterator() {
-                iterator = released
+                transferred = Disconnected(value: released)
             } else {
                 throw ProtocolSwitchError.requestStreamUnavailable
             }
@@ -526,7 +526,7 @@ extension NIOHTTPServer.ResponseSender {
             guard let relinquished = try await reader.relinquishIterator(waitingForRequestEnd: false) else {
                 throw ProtocolSwitchError.requestStreamUnavailable
             }
-            iterator = relinquished
+            transferred = consume relinquished
         }
 
         let control = NIOHTTPServer.TunnelControl(context: context, teardownTimeout: teardownTimeout)
@@ -547,7 +547,6 @@ extension NIOHTTPServer.ResponseSender {
         // written after it is ordered behind it, so it is bytes of the new protocol by the time it gets there.
         try await self.writer.write(.head(response))
 
-        var transferred = Disconnected<NIOHTTPServer.Reader.Iterator?>(value: iterator)
         let writer = self.writer
         // Once accepted, only the tunnel can end this exchange. The HTTP error path must
         // never send a second response or reset a stream already closed by the tunnel.
@@ -557,7 +556,7 @@ extension NIOHTTPServer.ResponseSender {
             try await withGracefulShutdownHandler {
                 do {
                     let scope = NIOHTTPServer.Scope()
-                    let iterator = transferred.swap(newValue: nil)!
+                    let iterator = transferred.take()!
                     #if UnstableHTTPDatagrams
                     var storage = NIOHTTPServer.ReaderStorage(iterator: iterator, control: control)
                     storage.datagrams = datagramInput

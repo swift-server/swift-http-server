@@ -189,7 +189,7 @@ extension NIOHTTPServer.Reader {
     consuming func relinquishIterator(
         waitingForRequestEnd: Bool,
         isolation actor: isolated (any Actor)? = #isolation
-    ) async throws -> sending Iterator? {
+    ) async throws -> Disconnected<Iterator>? {
         switch consume self.state {
         case .reading(var reading):
             if waitingForRequestEnd {
@@ -212,10 +212,10 @@ extension NIOHTTPServer.Reader {
                 }
             }
 
-            // The reader is consumed here and its exchange handle dropped with it, so nothing else can reach the
-            // iterator: the same reasoning as releasing it in `nextRequestPart(isolation:)`.
+            // The reader is consumed and its exchange handle dropped, just as in nextRequestPart(isolation:).
+            // Disconnect here so the iterator stays single-owner across the switch's suspension points.
             nonisolated(unsafe) let iterator = reading.iterator
-            return unsafe iterator
+            return unsafe Disconnected(value: iterator)
 
         case .finished:
             return nil
