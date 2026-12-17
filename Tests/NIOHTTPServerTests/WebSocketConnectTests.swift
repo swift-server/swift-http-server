@@ -73,6 +73,7 @@ struct WebSocketConnectTests {
     @Test("WebSocket survives the body deadline", .timeLimit(.minutes(1)), arguments: [NIOHTTPServer.HTTPVersion.http2])
     #endif
     func echo(_ version: NIOHTTPServer.HTTPVersion) async throws {
+        let (hold, release) = AsyncStream.makeStream(of: Void.self)
         var (server, client) = try TestHelpers.makeServerAndClientConfiguration(
             for: version,
             clientLogger: Logger(label: "WebSocketConnectTests.client"),
@@ -103,9 +104,12 @@ struct WebSocketConnectTests {
                     for try await message in inbound {
                         try await outbound.send(message)
                     }
+                    // The peer initiates Close and waits for us to finish the stream before releasing the route.
+                    for await _ in hold {}
                 }
             }
         ) { _, inbound, outbound in
+            defer { release.finish() }
             var responses = inbound.makeAsyncIterator()
             var request = HTTPRequest(method: .connect, scheme: "https", authority: "localhost", path: "/echo")
             request.extendedConnectProtocol = "websocket"
@@ -136,10 +140,8 @@ struct WebSocketConnectTests {
             }
             try #require(echo == [0x81, 2, 104, 105])
 
-            // Send a masked Close(1000) and finish our direction immediately.
-            // The separate HTTP/2 test below exercises a peer that waits to finish.
+            // Send a masked Close(1000) but keep our direction open until the server sends END_STREAM or FIN.
             try await outbound.write(.body(ByteBuffer(bytes: [0x88, 0x82, 1, 2, 3, 4, 2, 234])))
-            try await outbound.write(.end(nil))
             var close: [UInt8] = []
             while close.count < 4 {
                 guard case .body(let bytes) = try await responses.next() else {
@@ -151,6 +153,7 @@ struct WebSocketConnectTests {
             try #require(close == [0x88, 2, 3, 232])
             let end = try await responses.next()
             #expect(end == .end(nil))
+            try await outbound.write(.end(nil))
         }
     }
 }

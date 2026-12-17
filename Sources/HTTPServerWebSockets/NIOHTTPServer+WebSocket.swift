@@ -105,9 +105,10 @@ extension NIOHTTPServer {
 extension NIOHTTPServer.ResponseSender {
     /// Accepts a WebSocket handshake, and runs `body` with the open WebSocket.
     ///
-    /// The WebSocket is closed when `body` returns: a Close frame is sent if `body` did not send one, and the peer is
-    /// given ``NIOHTTPServer/WebSocketConfiguration/closeTimeout`` to answer it. If `body` throws, the peer is sent
-    /// `1011` and the error is rethrown. If the server starts shutting down gracefully, the peer is sent `1001`.
+    /// Returning from `body` starts a normal Close if neither side has started closing. A thrown route error
+    /// initiates Close with `1011`, and graceful shutdown initiates Close with `1001`. Once both Close frames
+    /// have been exchanged, transport teardown begins even if `body` is still running. A missing Close reply
+    /// fails the exchange even when `body` never reads a message.
     ///
     /// - Parameters:
     ///   - upgrade: The handshake being accepted.

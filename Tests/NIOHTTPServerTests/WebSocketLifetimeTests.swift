@@ -16,11 +16,11 @@ import HTTPAPIs
 import HTTPServerWebSockets
 import HTTPTypes
 import Logging
+import NIOConcurrencyHelpers
 import NIOCore
 import NIOHPACK
 import NIOHTTP2
 import NIOHTTPTypes
-import NIOConcurrencyHelpers
 import Testing
 
 @testable import NIOHTTPServer
@@ -38,25 +38,23 @@ struct WebSocketLifetimeTests {
         let (hold, release) = AsyncStream.makeStream(of: Void.self)
         let (counts, received) = AsyncStream.makeStream(of: Int.self)
 
-        try await Self.withWebSocket(
-            configuration: .init(),
-            route: { _, inbound, _ in
-                // The route is busy with something else while the peer sends far more than the WebSocket buffers.
-                for await _ in hold { break }
-                var count = 0
-                for try await message in inbound {
-                    guard case .binary(let bytes) = message, bytes.count == messageSize,
-                        Int(bytes[0]) << 8 | Int(bytes[1]) == count
-                    else {
-                        Issue.record("Message \(count) arrived out of order or damaged")
-                        break
-                    }
-                    count += 1
+        try await Self.withWebSocket(configuration: .init()) { _, inbound, _ in
+            // The route is busy with something else while the peer sends far more than the WebSocket buffers.
+            for await _ in hold { break }
+            var count = 0
+            for try await message in inbound {
+                guard case .binary(let bytes) = message, bytes.count == messageSize,
+                    Int(bytes[0]) << 8 | Int(bytes[1]) == count
+                else {
+                    Issue.record("Message \(count) arrived out of order or damaged")
+                    break
                 }
-                received.yield(count)
-            },
-            onExit: { _ in received.finish() }
-        ) { channel, inbound, outbound in
+                count += 1
+            }
+            received.yield(count)
+        } onExit: { _ in
+            received.finish()
+        } body: { channel, inbound, outbound in
             let written = NIOLockedValueBox(0)
             try await withThrowingTaskGroup(of: Void.self) { group in
                 group.addTask {
@@ -108,17 +106,13 @@ struct WebSocketLifetimeTests {
     func closeWithBacklog() async throws {
         let messageCount = 256
         let (hold, release) = AsyncStream.makeStream(of: Void.self)
-        try await Self.withWebSocket(
-            configuration: .init(closeTimeout: .seconds(10)),
-            route: { _, _, outbound in
-                // The route never reads. It closes once the peer's backlog has stopped the reader.
-                for await _ in hold { break }
-                try await outbound.close()
-            },
-            onExit: { error in
-                if let error { Issue.record("The WebSocket did not close cleanly: \(error)") }
-            }
-        ) { channel, inbound, outbound in
+        try await Self.withWebSocket(configuration: .init(closeTimeout: .seconds(10))) { _, _, outbound in
+            // The route never reads. It closes once the peer's backlog has stopped the reader.
+            for await _ in hold { break }
+            try await outbound.close()
+        } onExit: { error in
+            if let error { Issue.record("The WebSocket did not close cleanly: \(error)") }
+        } body: { channel, inbound, outbound in
             let written = NIOLockedValueBox(0)
             try await withThrowingTaskGroup(of: Void.self) { group in
                 group.addTask {
@@ -162,14 +156,79 @@ struct WebSocketLifetimeTests {
     }
 
     @available(anyAppleOS 27.0, *)
+    @Test("A successful Close ends the stream before the route returns", .timeLimit(.minutes(1)))
+    func busyRouteAfterClose() async throws {
+        let (hold, release) = AsyncStream.makeStream(of: Void.self)
+        let (outcomes, outcome) = AsyncStream.makeStream(of: Bool.self)
+        try await Self.withWebSocket(configuration: .init(closeTimeout: .milliseconds(300))) { _, _, outbound in
+            try await outbound.close()
+            for await _ in hold {}
+            try Task.checkCancellation()
+        } onExit: { error in
+            outcome.yield(error == nil)
+        } body: { _, inbound, outbound in
+            defer { release.finish() }
+            var frames = ServerFrames()
+            var answered = false
+            var sawEnd = false
+            read: for try await payload in inbound {
+                switch payload {
+                case .data(let data):
+                    frames.append(data)
+                    if !answered, !frames.all().isEmpty {
+                        answered = true
+                        try await outbound.write(Self.clientFrame(opcode: 0x8, [3, 232]))
+                    }
+                    if data.endStream {
+                        sawEnd = true
+                        try await outbound.write(.data(.init(data: .byteBuffer(ByteBuffer()), endStream: true)))
+                        break read
+                    }
+                case .rstStream(let code):
+                    Issue.record("Both Close frames were exchanged, but the stream was reset: \(code)")
+                    break read
+                default: break
+                }
+            }
+            try #require(sawEnd)
+            #expect(frames.all() == [.init(opcode: 0x8, payload: [3, 232])])
+            // The route outlives both budgets. Neither should still be running after both FINs.
+            try await Task.sleep(for: .milliseconds(700))
+            release.finish()
+            let success = await outcomes.first(where: { _ in true })
+            #expect(success == true)
+        }
+    }
+
+    @available(anyAppleOS 27.0, *)
+    @Test("Transport EOF without a Close fails even when the route never reads", .timeLimit(.minutes(1)))
+    func sendOnlyRouteMissingClose() async throws {
+        let (outcomes, outcome) = AsyncStream.makeStream(of: Bool.self)
+        try await Self.withWebSocket(configuration: .init()) { _, _, _ in
+        } onExit: { error in
+            outcome.yield((error as? NIOHTTPServer.WebSocketError) == .abnormalClosure)
+        } body: { _, inbound, outbound in
+            var frames = ServerFrames()
+            for try await payload in inbound {
+                guard case .data(let data) = payload else { continue }
+                frames.append(data)
+                if !frames.all().isEmpty { break }
+            }
+            try #require(frames.all() == [.init(opcode: 0x8, payload: [3, 232])])
+            try await outbound.write(.data(.init(data: .byteBuffer(ByteBuffer()), endStream: true)))
+            let abnormal = await outcomes.first(where: { _ in true })
+            #expect(abnormal == true)
+        }
+    }
+
+    @available(anyAppleOS 27.0, *)
     @Test("An unanswered Close resets the stream once the close timeout passes", .timeLimit(.minutes(1)))
     func unansweredClose() async throws {
         let (outcomes, outcome) = AsyncStream.makeStream(of: Bool.self)
-        try await Self.withWebSocket(
-            configuration: .init(closeTimeout: .milliseconds(200)),
-            route: { _, _, _ in },
-            onExit: { error in outcome.yield(error == nil) }
-        ) { _, inbound, _ in
+        try await Self.withWebSocket(configuration: .init(closeTimeout: .milliseconds(200))) { _, _, _ in
+        } onExit: { error in
+            outcome.yield(error == nil)
+        } body: { _, inbound, _ in
             let start = ContinuousClock.now
             let (frames, sawEnd, reset) = try await Self.readToEnd(inbound)
             let elapsed = start.duration(to: .now)
@@ -186,11 +245,9 @@ struct WebSocketLifetimeTests {
     @available(anyAppleOS 27.0, *)
     @Test("A peer that answers Close but never ends its stream is reset", .timeLimit(.minutes(1)))
     func answeredCloseWithoutEndOfStream() async throws {
-        try await Self.withWebSocket(
-            configuration: .init(closeTimeout: .milliseconds(300)),
-            route: { _, _, _ in },
-            onExit: { _ in }
-        ) { _, inbound, outbound in
+        try await Self.withWebSocket(configuration: .init(closeTimeout: .seconds(1))) { _, _, _ in
+        } onExit: { _ in
+        } body: { _, inbound, outbound in
             let start = ContinuousClock.now
             var frames = ServerFrames()
             var sawEnd = false
@@ -202,7 +259,7 @@ struct WebSocketLifetimeTests {
                     frames.append(data)
                     sawEnd = sawEnd || data.endStream
                     if !answered, !frames.all().isEmpty {
-                        // Answer late, but inside the timeout, and then leave the stream open.
+                        // Spend part of the handshake budget, then leave the stream open.
                         answered = true
                         try await Task.sleep(for: .milliseconds(200))
                         try await outbound.write(Self.clientFrame(opcode: 0x8, [3, 232]))
@@ -218,24 +275,21 @@ struct WebSocketLifetimeTests {
             #expect(frames.all() == [.init(opcode: 0x8, payload: [3, 232])])
             #expect(sawEnd, "The closing handshake finished, so the server should end its side in order first")
             #expect(reset == .cancel)
-            // The peer took 200 ms of the close timeout to answer, and then the transport got 300 ms to end.
-            #expect(elapsed >= .milliseconds(500))
-            #expect(elapsed < .seconds(2))
+            // The peer took 200 ms to answer. The transport then gets a full second of its own.
+            #expect(elapsed >= .milliseconds(1200))
+            #expect(elapsed < .seconds(4))
         }
     }
 
     @available(anyAppleOS 27.0, *)
     @Test("The close timeout releases the stream while the route is still running", .timeLimit(.minutes(1)))
     func routeIgnoresClosedWebSocket() async throws {
-        try await Self.withWebSocket(
-            configuration: .init(closeTimeout: .milliseconds(200)),
-            route: { _, _, outbound in
-                try await outbound.close()
-                // The route does not look at its WebSocket again for a while.
-                try await Task.sleep(for: .seconds(2))
-            },
-            onExit: { _ in }
-        ) { _, inbound, _ in
+        try await Self.withWebSocket(configuration: .init(closeTimeout: .milliseconds(200))) { _, _, outbound in
+            try await outbound.close()
+            // The route does not look at its WebSocket again for a while.
+            try await Task.sleep(for: .seconds(2))
+        } onExit: { _ in
+        } body: { _, inbound, _ in
             let start = ContinuousClock.now
             let (frames, _, reset) = try await Self.readToEnd(inbound)
             let elapsed = start.duration(to: .now)
@@ -250,33 +304,31 @@ struct WebSocketLifetimeTests {
     @Test("The close timeout wakes a send that flow control is holding", .timeLimit(.minutes(1)))
     func closeTimeoutWakesBlockedSend() async throws {
         let (results, result) = AsyncStream.makeStream(of: (sent: Int, waited: Duration).self)
-        try await Self.withWebSocket(
-            configuration: .init(closeTimeout: .milliseconds(200)),
-            route: { channel, _, outbound in
-                let sent = NIOLockedValueBox(0)
-                var closedAt: ContinuousClock.Instant?
-                defer {
-                    result.yield((sent.withLockedValue { $0 }, closedAt.map { $0.duration(to: .now) } ?? .zero))
-                }
-                try await withThrowingTaskGroup(of: Void.self) { group in
-                    group.addTask {
-                        let block = [UInt8](repeating: 42, count: 32 << 10)
-                        for _ in 0..<512 {
-                            try await outbound.send(binary: block)
-                            sent.withLockedValue { $0 += 1 }
-                            try await channel.eventLoop.submit {}.get()
-                        }
+        try await Self.withWebSocket(configuration: .init(closeTimeout: .milliseconds(200))) { channel, _, outbound in
+            let sent = NIOLockedValueBox(0)
+            var closedAt: ContinuousClock.Instant?
+            defer {
+                result.yield((sent.withLockedValue { $0 }, closedAt.map { $0.duration(to: .now) } ?? .zero))
+            }
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    let block = [UInt8](repeating: 42, count: 32 << 10)
+                    for _ in 0..<512 {
+                        try await outbound.send(binary: block)
+                        sent.withLockedValue { $0 += 1 }
+                        try await channel.eventLoop.submit {}.get()
                     }
-                    // Wait for the peer, which reads nothing, to stop the sends.
-                    _ = try await Self.waitUntilHeldBack(channel) { sent.withLockedValue { $0 } }
-                    closedAt = .now
-                    // The Close frame is queued behind the send that cannot make progress.
-                    try? await outbound.close()
-                    try await group.waitForAll()
                 }
-            },
-            onExit: { _ in result.finish() }
-        ) { _, _, _ in
+                // Wait for the peer, which reads nothing, to stop the sends.
+                _ = try await Self.waitUntilHeldBack(channel) { sent.withLockedValue { $0 } }
+                closedAt = .now
+                // The Close frame is queued behind the send that cannot make progress.
+                try? await outbound.close()
+                try await group.waitForAll()
+            }
+        } onExit: { _ in
+            result.finish()
+        } body: { _, _, _ in
             // Reading nothing is what holds the server's sends back.
             let outcome = await results.first(where: { _ in true })
             let (sent, waited) = try #require(outcome)
@@ -301,9 +353,10 @@ extension WebSocketLifetimeTests {
     ///   - body: What the client does, given its channel for the stream and the frames in each direction.
     static func withWebSocket(
         configuration: NIOHTTPServer.WebSocketConfiguration,
-        route: @escaping @Sendable (
-            any Channel, NIOHTTPServer.WebSocketInbound, NIOHTTPServer.WebSocketOutbound
-        ) async throws -> Void,
+        route:
+            @escaping @Sendable (
+                any Channel, NIOHTTPServer.WebSocketInbound, NIOHTTPServer.WebSocketOutbound
+            ) async throws -> Void,
         onExit: @escaping @Sendable ((any Error)?) -> Void,
         body: (any Channel, NIOAsyncChannelInboundStream<HTTP2Frame.FramePayload>, Frames) async throws -> Void
     ) async throws {
