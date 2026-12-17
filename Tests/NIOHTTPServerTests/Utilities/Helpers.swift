@@ -148,6 +148,22 @@ extension QUICConfiguration {
 
 @available(anyAppleOS 27.0, *)
 struct TestHelpers {
+    /// Waits until flow control has stopped whatever is writing to `channel`, and stays stopped.
+    ///
+    /// A writer only learns that its channel is no longer writable once the channel's event loop has run, so the
+    /// writers in these tests give the loop a turn after each write. One that did not could hand the loop everything
+    /// it had before the loop said stop, and would look as if nothing had held it back.
+    ///
+    /// - Returns: `count()` at the point the writer stopped.
+    static func waitUntilHeldBack(_ channel: any Channel, count: () -> Int) async throws -> Int {
+        while true {
+            while channel.isWritable { try await Task.sleep(for: .milliseconds(5)) }
+            let before = count()
+            try await Task.sleep(for: .milliseconds(200))
+            if !channel.isWritable, count() == before { return before }
+        }
+    }
+
     /// Starts `server` with `serverHandler`, waits for it to begin listening, runs `body` with the first
     /// listening address, then cancels the server task.
     static func withServer(

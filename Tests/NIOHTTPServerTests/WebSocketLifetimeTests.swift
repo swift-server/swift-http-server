@@ -173,7 +173,7 @@ struct WebSocketLifetimeTests {
                 }
 
                 // The peer's writes stop completing once every buffer between it and the route is full.
-                let stalledAt = try await Self.waitUntilHeldBack(channel) { written.withLockedValue { $0 } }
+                let stalledAt = try await TestHelpers.waitUntilHeldBack(channel) { written.withLockedValue { $0 } }
                 // With 1 MiB payloads the default 4 MiB limit must stall the sender before the eighth.
                 // Small messages hit the count limit first, with some extra in transport buffers.
                 #expect(
@@ -240,7 +240,7 @@ struct WebSocketLifetimeTests {
                     // the backlog, keeping none of it, to find it.
                     try await outbound.write(Self.clientFrame(opcode: 0x8, [3, 232]))
                 }
-                let stalledAt = try await Self.waitUntilHeldBack(channel) { written.withLockedValue { $0 } }
+                let stalledAt = try await TestHelpers.waitUntilHeldBack(channel) { written.withLockedValue { $0 } }
                 #expect(stalledAt < 64, "Nothing held the peer back: it got \(stalledAt) messages through")
                 release.yield()
 
@@ -549,7 +549,7 @@ struct WebSocketLifetimeTests {
             try await input.run(
                 with: outbound,
                 receiving: { _, _ in
-                    _ = try await Self.waitUntilHeldBack(channel) { sent.withLockedValue { $0 } }
+                    _ = try await TestHelpers.waitUntilHeldBack(channel) { sent.withLockedValue { $0 } }
                     closeTime.withLockedValue { $0 = .now }
                     // Returning starts Close even with a blocked send in the other child.
                 },
@@ -644,22 +644,6 @@ extension WebSocketLifetimeTests {
                 try await outbound.write(.headers(.init(headers: headers, endStream: false)))
                 try await body(stream.channel, inbound, outbound)
             }
-        }
-    }
-
-    /// Waits until flow control has stopped whatever is writing to `channel`, and stays stopped.
-    ///
-    /// A writer only learns that its channel is no longer writable once the channel's event loop has run, so the
-    /// writers in these tests give the loop a turn after each write. One that did not could hand the loop everything
-    /// it had before the loop said stop, and would look as if nothing had held it back.
-    ///
-    /// - Returns: `count()` at the point the writer stopped.
-    static func waitUntilHeldBack(_ channel: any Channel, count: () -> Int) async throws -> Int {
-        while true {
-            while channel.isWritable { try await Task.sleep(for: .milliseconds(5)) }
-            let before = count()
-            try await Task.sleep(for: .milliseconds(200))
-            if !channel.isWritable, count() == before { return before }
         }
     }
 

@@ -16,6 +16,7 @@ import BasicContainers
 import HTTPAPIs
 import HTTPTypes
 import Logging
+import NIOConcurrencyHelpers
 import NIOCore
 import NIOHPACK
 import NIOHTTP2
@@ -440,29 +441,25 @@ extension TunnelLifetimeTests {
             server: server,
             serverHandler: HTTPServerClosureRequestHandler { _, context, reader, sender in
                 let channel = context.channel
+                let written = NIOLockedValueBox(0)
                 try await sender.switchProtocols(.init(status: .ok), reader: reader) { input, output in
                     try await output.withConcurrentIO(
                         reader: input,
                         read: { _ in },
                         write: { output in
-                            var count = 0
-                            defer { sent.yield(count) }
+                            defer { sent.yield(written.withLockedValue { $0 }) }
                             let block = [UInt8](repeating: 42, count: 32768)
                             for _ in 0..<256 {
                                 var data = UniqueArray<UInt8>(copying: block)
                                 try await output.write(buffer: &data)
-                                count += 1
+                                written.withLockedValue { $0 += 1 }
                                 try await channel.eventLoop.submit {}.get()
                             }
                         }
                     ) { group in
                         group.addTask {
-                            // Let the event loop drain the enqueued writes and apply flow control.
-                            for _ in 0..<200 where channel.isWritable {
-                                try await Task.sleep(for: .milliseconds(5))
-                            }
-                            try await Task.sleep(for: .milliseconds(100))
-                            #expect(!channel.isWritable)
+                            // Writability can change briefly while the client fills its own buffers.
+                            _ = try await TestHelpers.waitUntilHeldBack(channel) { written.withLockedValue { $0 } }
                             throw TestError.intentional
                         }
                     }
