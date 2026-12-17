@@ -412,13 +412,14 @@ extension NIOHTTPServer.ResponseSender {
     /// How a client asks for the switch, and how the server agrees to it, depends on the HTTP version:
     ///
     /// - Over HTTP/1.1 the request carries `Upgrade`, and `response` must be `101 Switching Protocols`. Once it is
-    ///   sent the whole connection belongs to the new protocol and is closed when `body` returns.
+    ///   sent the whole connection belongs to the new protocol and closes during teardown.
     /// - Over HTTP/2 and HTTP/3 the request is a `CONNECT` (an Extended CONNECT when it names a protocol), and
     ///   the response must have a successful status. On return the server finishes the local direction
     ///   if still open and waits for stream termination up to the teardown deadline.
     ///
-    /// Every successful path must return the completion of `finish()`, `finishExchange(reader:)`,
-    /// or `withConcurrentIO`. Use `returning(_:)` on a completion to supply a result after half-close.
+    /// Every successful path returns the completion of `finish()`, `finish(buffer:)`, `finish(using:)`,
+    /// `finishExchange(reader:)` or `withConcurrentIO`. To pass the writer to a consuming generic
+    /// algorithm, call it inside `finish(using:)`. Use `returning(_:)` to supply a result after half-close.
     /// Neither stream can escape the closure. Use `withConcurrentIO` for a task per direction.
     /// Finishing only the writer leaves reads available. Calling
     /// `finishExchange(reader:)` starts orderly teardown early. Returning from the closure joins that teardown.
@@ -431,8 +432,9 @@ extension NIOHTTPServer.ResponseSender {
     /// - Parameters:
     ///   - response: The response that accepts the switch, including any fields the new protocol requires.
     ///   - reader: The request's reader. On HTTP/1.1 at most 16 KiB of unread request body is discarded.
-    ///   - teardownTimeout: Bounds the final write and wait for peer FIN from the first call to
-    ///     `finishExchange(reader:)` or the return of the closure, whichever happens first.
+    ///   - teardownTimeout: Bounds the final write and wait for peer FIN. Starts when both concurrent
+    ///     operations have returned, when `finishExchange(reader:)` is called or when the switch
+    ///     closure returns, whichever comes first. A half-close alone leaves the reader unbounded.
     ///   - body: The closure that speaks the new protocol. Throwing from it aborts the exchange.
     /// - Throws: ``ProtocolSwitchError`` if the request did not ask to switch or `response` does not accept it, or
     ///   whatever `body` throws.
