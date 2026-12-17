@@ -22,6 +22,7 @@ import NIOHTTP2
 import NIOHTTPTypes
 import NIOPosix
 import ServiceLifecycleTestKit
+import Synchronization
 import Testing
 
 @testable import NIOHTTPServer
@@ -95,13 +96,13 @@ struct TunnelLifetimeTests {
     }
 
     @available(anyAppleOS 27.0, *)
-    enum Termination: Sendable { case explicit, budget, missingFIN }
+    enum Termination: Sendable { case cancelledRead, missingFIN }
 
     @available(anyAppleOS 27.0, *)
     @Test(
-        "HTTP/2 abort or missing FIN affects only the tunnel",
+        "An HTTP/2 tunnel torn down by a throw or a missing FIN leaves the connection usable",
         .timeLimit(.minutes(1)),
-        arguments: [Termination.explicit, .budget, .missingFIN]
+        arguments: [Termination.cancelledRead, .missingFIN]
     )
     func interruptTunnel(mode: Termination) async throws {
         let (server, client) = try TestHelpers.makeServerAndClientConfiguration(
@@ -119,24 +120,22 @@ struct TunnelLifetimeTests {
                 try await sender.switchProtocols(
                     .init(status: .ok),
                     reader: reader,
-                    teardownTimeout: mode == .budget ? .seconds(5) : .milliseconds(250)
-                ) { input, output in
-                    if mode == .budget {
-                        // A public deadline must survive user closure exit. Later, looser
-                        // deadlines cannot restart the clock.
-                        output.control.limitLifetime(to: .milliseconds(100))
-                        output.control.limitLifetime(to: .seconds(10))
-                    }
-                    if mode == .explicit {
-                        var input = input
-                        let control = output.control
+                    teardownTimeout: .milliseconds(250)
+                ) { input, _ in
+                    if mode == .cancelledRead {
+                        // Only cancelling the task that is reading interrupts the read, so the reader moves to a
+                        // child task. The deadline throwing is what cancels it, and what tears the tunnel down.
+                        let input = Mutex<NIOHTTPServer.UpgradedReader?>(input)
                         try await withThrowingTaskGroup(of: Void.self) { group in
                             group.addTask {
-                                try await Task.sleep(for: .milliseconds(100))
-                                control.abort()
-                                control.abort()
+                                guard var input = input.withLock({ $0.take() }) else { return }
+                                try await input.read { _, _ in }
                             }
-                            try await input.read { _, _ in }
+                            group.addTask {
+                                try await Task.sleep(for: .milliseconds(100))
+                                throw TestError.intentional
+                            }
+                            try await group.next()
                         }
                     }
                 }
@@ -157,8 +156,8 @@ struct TunnelLifetimeTests {
                     }
                     if reset != nil { break }
                 }
-                #expect(sawEnd == (mode != .explicit))
-                if mode == .budget { #expect(start.duration(to: .now) < .seconds(3)) }
+                #expect(sawEnd == (mode != .cancelledRead))
+                #expect(start.duration(to: .now) < .seconds(3))
                 #expect(reset == .cancel)
             }
             let sibling = try await connection.makeRequestChannel(expectedHTTPVersion: .http2)
@@ -249,7 +248,7 @@ extension TunnelLifetimeTests {
 
     #if HTTP3
     @available(anyAppleOS 27.0, *)
-    @Test("Aborting a blocked HTTP/3 read leaves the connection usable", .timeLimit(.minutes(1)))
+    @Test("Cancelling a blocked HTTP/3 read and throwing leaves the connection usable", .timeLimit(.minutes(1)))
     func interruptHTTP3() async throws {
         let (server, client) = try TestHelpers.makeServerAndClientConfiguration(
             for: .http3,
@@ -265,16 +264,18 @@ extension TunnelLifetimeTests {
                     return try await sender.sendAndFinish(.init(status: .ok))
                 }
                 defer { signal.yield(true) }
-                try await sender.switchProtocols(.init(status: .ok), reader: reader) { input, output in
-                    var input = input
-                    let control = output.control
+                try await sender.switchProtocols(.init(status: .ok), reader: reader) { input, _ in
+                    let input = Mutex<NIOHTTPServer.UpgradedReader?>(input)
                     try await withThrowingTaskGroup(of: Void.self) { group in
                         group.addTask {
-                            try await Task.sleep(for: .milliseconds(150))
-                            control.abort()
-                            control.abort()
+                            guard var input = input.withLock({ $0.take() }) else { return }
+                            try await input.read { _, _ in }
                         }
-                        try await input.read { _, _ in }
+                        group.addTask {
+                            try await Task.sleep(for: .milliseconds(150))
+                            throw TestError.intentional
+                        }
+                        try await group.next()
                     }
                 }
             }
@@ -307,48 +308,6 @@ extension TunnelLifetimeTests {
 }
 
 extension TunnelLifetimeTests {
-    @available(anyAppleOS 27.0, *)
-    @Test("A retained abort handle expires when the closure returns", .timeLimit(.minutes(1)))
-    func lateAbort() async throws {
-        let (server, client) = try TestHelpers.makeServerAndClientConfiguration(
-            for: .http2,
-            clientLogger: Logger(label: "client"),
-            serverLogger: Logger(label: "server")
-        )
-        let (controls, sink) = AsyncStream.makeStream(of: NIOHTTPServer.TunnelControl.self)
-        let (completed, result) = AsyncStream.makeStream(of: Int.self)
-        try await TestHelpers.withClientServerConnection(
-            clientConfiguration: client,
-            server: server,
-            serverHandler: HTTPServerClosureRequestHandler { _, _, reader, sender in
-                defer { result.finish() }
-                let value = try await sender.switchProtocols(.init(status: .ok), reader: reader) { _, output in
-                    sink.yield(output.control)
-                    return 42
-                }
-                result.yield(value)
-            }
-        ) { _, connection in
-            let tunnel = try await connection.makeRawHTTP2RequestStream()
-            try await tunnel.executeThenClose { inbound, outbound in
-                let headers: HPACKHeaders = [":method": "CONNECT", ":authority": "localhost:443"]
-                try await outbound.write(.headers(.init(headers: headers, endStream: false)))
-                for try await part in inbound {
-                    if case .rstStream = part { Issue.record("Late abort reset a completed tunnel") }
-                    if case .data(let data) = part, data.endStream {
-                        let control = await controls.first(where: { _ in true })
-                        control?.abort()
-                        control?.limitLifetime(to: .zero)
-                        try await Task.sleep(for: .milliseconds(75))
-                        try await outbound.write(.data(.init(data: .byteBuffer(ByteBuffer()), endStream: true)))
-                    }
-                }
-                let value = await completed.first(where: { _ in true })
-                #expect(value == 42)
-            }
-        }
-    }
-
     @available(anyAppleOS 27.0, *)
     @Test("Server shutdown bounds a blocked HTTP/1.1 tunnel read", .timeLimit(.minutes(1)))
     func gracefulShutdownDeadline() async throws {
@@ -403,7 +362,7 @@ extension TunnelLifetimeTests {
 
 extension TunnelLifetimeTests {
     @available(anyAppleOS 27.0, *)
-    @Test("Aborting an HTTP/2 stream wakes a flow-controlled writer", .timeLimit(.minutes(1)))
+    @Test("Cancelling a flow-controlled HTTP/2 write wakes it", .timeLimit(.minutes(1)))
     func blockedWrite() async throws {
         let (server, client) = try TestHelpers.makeServerAndClientConfiguration(
             for: .http2,
@@ -417,9 +376,20 @@ extension TunnelLifetimeTests {
             serverHandler: HTTPServerClosureRequestHandler { _, context, reader, sender in
                 let channel = context.channel
                 try await sender.switchProtocols(.init(status: .ok), reader: reader) { _, output in
-                    var output = output
-                    let control = output.control
+                    let output = Mutex<NIOHTTPServer.UpgradedWriter?>(output)
                     try await withThrowingTaskGroup(of: Void.self) { group in
+                        group.addTask {
+                            guard var output = output.withLock({ $0.take() }) else { return }
+                            var count = 0
+                            defer { sent.yield(count) }
+                            let block = [UInt8](repeating: 42, count: 32768)
+                            for _ in 0..<256 {
+                                var data = UniqueArray<UInt8>(copying: block)
+                                try await output.write(buffer: &data)
+                                count += 1
+                                try await channel.eventLoop.submit {}.get()
+                            }
+                        }
                         group.addTask {
                             // Let the event loop drain the enqueued writes and apply flow control.
                             for _ in 0..<200 where channel.isWritable {
@@ -427,17 +397,9 @@ extension TunnelLifetimeTests {
                             }
                             try await Task.sleep(for: .milliseconds(100))
                             #expect(!channel.isWritable)
-                            control.abort()
+                            throw TestError.intentional
                         }
-                        var count = 0
-                        defer { sent.yield(count) }
-                        let block = [UInt8](repeating: 42, count: 32768)
-                        for _ in 0..<256 {
-                            var data = UniqueArray<UInt8>(copying: block)
-                            try await output.write(buffer: &data)
-                            count += 1
-                            try await channel.eventLoop.submit {}.get()
-                        }
+                        try await group.next()
                     }
                 }
             }

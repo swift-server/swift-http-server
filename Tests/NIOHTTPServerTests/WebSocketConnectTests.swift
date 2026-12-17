@@ -290,7 +290,7 @@ extension WebSocketConnectTests {
 
 @available(anyAppleOS 27.0, *)
 extension TestClientConnection.Configuration {
-    fileprivate mutating func observeExtendedConnect() -> AsyncStream<Bool> {
+    mutating func observeExtendedConnect() -> AsyncStream<Bool> {
         let (values, result) = AsyncStream.makeStream(of: Bool.self, bufferingPolicy: .bufferingOldest(1))
         let isHTTP2 = self.httpVersion == .http2
         let previous = self.additionalConnectionChannelInitializer

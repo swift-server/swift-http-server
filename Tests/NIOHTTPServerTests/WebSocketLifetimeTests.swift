@@ -1,0 +1,449 @@
+//===----------------------------------------------------------------------===//
+//
+// This source file is part of the Swift HTTP Server open source project
+//
+// Copyright (c) 2026 Apple Inc. and the Swift HTTP Server project authors
+// Licensed under Apache License v2.0
+//
+// See LICENSE.txt for license information
+// See CONTRIBUTORS.txt for the list of Swift HTTP Server project authors
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+//===----------------------------------------------------------------------===//
+
+import HTTPAPIs
+import HTTPServerWebSockets
+import HTTPTypes
+import Logging
+import NIOCore
+import NIOHPACK
+import NIOHTTP2
+import NIOHTTPTypes
+import NIOConcurrencyHelpers
+import Testing
+
+@testable import NIOHTTPServer
+
+/// What a WebSocket does when its peer, or the route using it, stops cooperating.
+///
+/// Every test speaks raw HTTP/2 frames, so that it can tell a stream that ended from one that was reset.
+@Suite
+struct WebSocketLifetimeTests {
+    @available(anyAppleOS 27.0, *)
+    @Test("A stalled consumer holds the peer back instead of closing the WebSocket", .timeLimit(.minutes(1)))
+    func stalledConsumer() async throws {
+        let messageCount = 256
+        let messageSize = 32 << 10
+        let (hold, release) = AsyncStream.makeStream(of: Void.self)
+        let (counts, received) = AsyncStream.makeStream(of: Int.self)
+
+        try await Self.withWebSocket(
+            configuration: .init(),
+            route: { _, inbound, _ in
+                // The route is busy with something else while the peer sends far more than the WebSocket buffers.
+                for await _ in hold { break }
+                var count = 0
+                for try await message in inbound {
+                    guard case .binary(let bytes) = message, bytes.count == messageSize,
+                        Int(bytes[0]) << 8 | Int(bytes[1]) == count
+                    else {
+                        Issue.record("Message \(count) arrived out of order or damaged")
+                        break
+                    }
+                    count += 1
+                }
+                received.yield(count)
+            },
+            onExit: { _ in received.finish() }
+        ) { channel, inbound, outbound in
+            let written = NIOLockedValueBox(0)
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    for index in 0..<messageCount {
+                        var payload = [UInt8](repeating: 42, count: messageSize)
+                        payload[0] = UInt8(index >> 8)
+                        payload[1] = UInt8(index & 0xFF)
+                        try await outbound.write(Self.clientFrame(opcode: 0x2, payload))
+                        written.withLockedValue { $0 += 1 }
+                        try await channel.eventLoop.submit {}.get()
+                    }
+                    try await outbound.write(Self.clientFrame(opcode: 0x8, [3, 232]))
+                }
+
+                // The peer's writes stop completing once every buffer between it and the route is full.
+                let stalledAt = try await Self.waitUntilHeldBack(channel) { written.withLockedValue { $0 } }
+                // Eight messages are read ahead, and a few more fit in the buffers on the way.
+                #expect(stalledAt < 64, "Nothing held the peer back: it got \(stalledAt) messages through")
+
+                release.yield()
+                var frames = ServerFrames()
+                var reset: NIOHTTP2.HTTP2ErrorCode?
+                read: for try await payload in inbound {
+                    switch payload {
+                    case .data(let data):
+                        frames.append(data)
+                        if data.endStream {
+                            try await outbound.write(.data(.init(data: .byteBuffer(ByteBuffer()), endStream: true)))
+                            break read
+                        }
+                    case .rstStream(let code):
+                        reset = code
+                        break read
+                    default:
+                        break
+                    }
+                }
+                #expect(reset == nil)
+                #expect(frames.all() == [.init(opcode: 0x8, payload: [3, 232])])
+                try await group.waitForAll()
+            }
+            let count = await counts.first(where: { _ in true })
+            #expect(count == messageCount)
+        }
+    }
+
+    @available(anyAppleOS 27.0, *)
+    @Test("Closing releases a reader that was waiting for the route", .timeLimit(.minutes(1)))
+    func closeWithBacklog() async throws {
+        let messageCount = 256
+        let (hold, release) = AsyncStream.makeStream(of: Void.self)
+        try await Self.withWebSocket(
+            configuration: .init(closeTimeout: .seconds(10)),
+            route: { _, _, outbound in
+                // The route never reads. It closes once the peer's backlog has stopped the reader.
+                for await _ in hold { break }
+                try await outbound.close()
+            },
+            onExit: { error in
+                if let error { Issue.record("The WebSocket did not close cleanly: \(error)") }
+            }
+        ) { channel, inbound, outbound in
+            let written = NIOLockedValueBox(0)
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    for _ in 0..<messageCount {
+                        try await outbound.write(Self.clientFrame(opcode: 0x2, [UInt8](repeating: 42, count: 32 << 10)))
+                        written.withLockedValue { $0 += 1 }
+                        try await channel.eventLoop.submit {}.get()
+                    }
+                    // The peer's own Close is behind everything else it sent, so the server has to read through
+                    // the backlog, keeping none of it, to find it.
+                    try await outbound.write(Self.clientFrame(opcode: 0x8, [3, 232]))
+                }
+                let stalledAt = try await Self.waitUntilHeldBack(channel) { written.withLockedValue { $0 } }
+                #expect(stalledAt < 64, "Nothing held the peer back: it got \(stalledAt) messages through")
+                release.yield()
+
+                let start = ContinuousClock.now
+                var frames = ServerFrames()
+                var reset: NIOHTTP2.HTTP2ErrorCode?
+                read: for try await payload in inbound {
+                    switch payload {
+                    case .data(let data):
+                        frames.append(data)
+                        if data.endStream {
+                            try await outbound.write(.data(.init(data: .byteBuffer(ByteBuffer()), endStream: true)))
+                            break read
+                        }
+                    case .rstStream(let code):
+                        reset = code
+                        break read
+                    default:
+                        break
+                    }
+                }
+                #expect(reset == nil)
+                #expect(frames.all() == [.init(opcode: 0x8, payload: [3, 232])])
+                #expect(start.duration(to: .now) < .seconds(5), "The closing handshake waited for the timeout")
+                try await group.waitForAll()
+            }
+        }
+    }
+
+    @available(anyAppleOS 27.0, *)
+    @Test("An unanswered Close resets the stream once the close timeout passes", .timeLimit(.minutes(1)))
+    func unansweredClose() async throws {
+        let (outcomes, outcome) = AsyncStream.makeStream(of: Bool.self)
+        try await Self.withWebSocket(
+            configuration: .init(closeTimeout: .milliseconds(200)),
+            route: { _, _, _ in },
+            onExit: { error in outcome.yield(error == nil) }
+        ) { _, inbound, _ in
+            let start = ContinuousClock.now
+            let (frames, sawEnd, reset) = try await Self.readToEnd(inbound)
+            let elapsed = start.duration(to: .now)
+            #expect(frames == [.init(opcode: 0x8, payload: [3, 232])])
+            #expect(!sawEnd)
+            #expect(reset == .cancel)
+            #expect(elapsed >= .milliseconds(200))
+            #expect(elapsed < .seconds(2))
+            let returned = await outcomes.first(where: { _ in true })
+            #expect(returned == false, "The handler should learn that the WebSocket did not close cleanly")
+        }
+    }
+
+    @available(anyAppleOS 27.0, *)
+    @Test("A peer that answers Close but never ends its stream is reset", .timeLimit(.minutes(1)))
+    func answeredCloseWithoutEndOfStream() async throws {
+        try await Self.withWebSocket(
+            configuration: .init(closeTimeout: .milliseconds(300)),
+            route: { _, _, _ in },
+            onExit: { _ in }
+        ) { _, inbound, outbound in
+            let start = ContinuousClock.now
+            var frames = ServerFrames()
+            var sawEnd = false
+            var reset: NIOHTTP2.HTTP2ErrorCode?
+            var answered = false
+            read: for try await payload in inbound {
+                switch payload {
+                case .data(let data):
+                    frames.append(data)
+                    sawEnd = sawEnd || data.endStream
+                    if !answered, !frames.all().isEmpty {
+                        // Answer late, but inside the timeout, and then leave the stream open.
+                        answered = true
+                        try await Task.sleep(for: .milliseconds(200))
+                        try await outbound.write(Self.clientFrame(opcode: 0x8, [3, 232]))
+                    }
+                case .rstStream(let code):
+                    reset = code
+                    break read
+                default:
+                    break
+                }
+            }
+            let elapsed = start.duration(to: .now)
+            #expect(frames.all() == [.init(opcode: 0x8, payload: [3, 232])])
+            #expect(sawEnd, "The closing handshake finished, so the server should end its side in order first")
+            #expect(reset == .cancel)
+            // The peer took 200 ms of the close timeout to answer, and then the transport got 300 ms to end.
+            #expect(elapsed >= .milliseconds(500))
+            #expect(elapsed < .seconds(2))
+        }
+    }
+
+    @available(anyAppleOS 27.0, *)
+    @Test("The close timeout releases the stream while the route is still running", .timeLimit(.minutes(1)))
+    func routeIgnoresClosedWebSocket() async throws {
+        try await Self.withWebSocket(
+            configuration: .init(closeTimeout: .milliseconds(200)),
+            route: { _, _, outbound in
+                try await outbound.close()
+                // The route does not look at its WebSocket again for a while.
+                try await Task.sleep(for: .seconds(2))
+            },
+            onExit: { _ in }
+        ) { _, inbound, _ in
+            let start = ContinuousClock.now
+            let (frames, _, reset) = try await Self.readToEnd(inbound)
+            let elapsed = start.duration(to: .now)
+            #expect(frames == [.init(opcode: 0x8, payload: [3, 232])])
+            #expect(reset == .cancel)
+            #expect(elapsed >= .milliseconds(200))
+            #expect(elapsed < .seconds(1), "The stream stayed open for \(elapsed), until the route returned")
+        }
+    }
+
+    @available(anyAppleOS 27.0, *)
+    @Test("The close timeout wakes a send that flow control is holding", .timeLimit(.minutes(1)))
+    func closeTimeoutWakesBlockedSend() async throws {
+        let (results, result) = AsyncStream.makeStream(of: (sent: Int, waited: Duration).self)
+        try await Self.withWebSocket(
+            configuration: .init(closeTimeout: .milliseconds(200)),
+            route: { channel, _, outbound in
+                let sent = NIOLockedValueBox(0)
+                var closedAt: ContinuousClock.Instant?
+                defer {
+                    result.yield((sent.withLockedValue { $0 }, closedAt.map { $0.duration(to: .now) } ?? .zero))
+                }
+                try await withThrowingTaskGroup(of: Void.self) { group in
+                    group.addTask {
+                        let block = [UInt8](repeating: 42, count: 32 << 10)
+                        for _ in 0..<512 {
+                            try await outbound.send(binary: block)
+                            sent.withLockedValue { $0 += 1 }
+                            try await channel.eventLoop.submit {}.get()
+                        }
+                    }
+                    // Wait for the peer, which reads nothing, to stop the sends.
+                    _ = try await Self.waitUntilHeldBack(channel) { sent.withLockedValue { $0 } }
+                    closedAt = .now
+                    // The Close frame is queued behind the send that cannot make progress.
+                    try? await outbound.close()
+                    try await group.waitForAll()
+                }
+            },
+            onExit: { _ in result.finish() }
+        ) { _, _, _ in
+            // Reading nothing is what holds the server's sends back.
+            let outcome = await results.first(where: { _ in true })
+            let (sent, waited) = try #require(outcome)
+            #expect(sent > 0 && sent < 512)
+            #expect(waited >= .milliseconds(200))
+            #expect(waited < .seconds(2))
+        }
+    }
+}
+
+// MARK: - Helpers
+
+@available(anyAppleOS 27.0, *)
+extension WebSocketLifetimeTests {
+    typealias Frames = NIOAsyncChannelOutboundWriter<HTTP2Frame.FramePayload>
+
+    /// Opens a WebSocket over an HTTP/2 Extended CONNECT stream, and runs `body` with the stream's raw frames.
+    ///
+    /// - Parameters:
+    ///   - route: What the server does with the WebSocket. It is also given the server's channel for the stream.
+    ///   - onExit: Called on the server with the error accepting the WebSocket threw, or `nil` if it returned.
+    ///   - body: What the client does, given its channel for the stream and the frames in each direction.
+    static func withWebSocket(
+        configuration: NIOHTTPServer.WebSocketConfiguration,
+        route: @escaping @Sendable (
+            any Channel, NIOHTTPServer.WebSocketInbound, NIOHTTPServer.WebSocketOutbound
+        ) async throws -> Void,
+        onExit: @escaping @Sendable ((any Error)?) -> Void,
+        body: (any Channel, NIOAsyncChannelInboundStream<HTTP2Frame.FramePayload>, Frames) async throws -> Void
+    ) async throws {
+        var (server, client) = try TestHelpers.makeServerAndClientConfiguration(
+            for: .http2,
+            clientLogger: Logger(label: "WebSocketLifetimeTests.client"),
+            serverLogger: Logger(label: "WebSocketLifetimeTests.server")
+        ) { configuration in
+            configuration.supportedHTTPVersions = [.http2(config: .init(enableConnectProtocol: true))]
+        }
+        let negotiation = client.observeExtendedConnect()
+        try await TestHelpers.withClientServerConnection(
+            clientConfiguration: client,
+            server: server,
+            serverHandler: HTTPServerClosureRequestHandler { request, context, reader, sender in
+                let handshake = try #require(
+                    NIOHTTPServer.WebSocketUpgradeRequest(request, httpVersion: context.httpVersion)
+                )
+                let channel = context.channel
+                do {
+                    try await sender.acceptWebSocketUpgrade(
+                        handshake,
+                        reader: reader,
+                        configuration: configuration
+                    ) { inbound, outbound in
+                        try await route(channel, inbound, outbound)
+                    }
+                    onExit(nil)
+                } catch {
+                    onExit(error)
+                    throw error
+                }
+            }
+        ) { _, connection in
+            let stream = try await connection.makeRawHTTP2RequestStream()
+            try await stream.executeThenClose { inbound, outbound in
+                let headers: HPACKHeaders = [
+                    ":method": "CONNECT",
+                    ":scheme": "https",
+                    ":authority": "localhost",
+                    ":path": "/",
+                    ":protocol": "websocket",
+                    "sec-websocket-version": "13",
+                ]
+                let advertised = await negotiation.first(where: { _ in true })
+                try #require(advertised == true)
+                try await outbound.write(.headers(.init(headers: headers, endStream: false)))
+                try await body(stream.channel, inbound, outbound)
+            }
+        }
+    }
+
+    /// Waits until flow control has stopped whatever is writing to `channel`, and stays stopped.
+    ///
+    /// A writer only learns that its channel is no longer writable once the channel's event loop has run, so the
+    /// writers in these tests give the loop a turn after each write. One that did not could hand the loop everything
+    /// it had before the loop said stop, and would look as if nothing had held it back.
+    ///
+    /// - Returns: `count()` at the point the writer stopped.
+    static func waitUntilHeldBack(_ channel: any Channel, count: () -> Int) async throws -> Int {
+        while true {
+            while channel.isWritable { try await Task.sleep(for: .milliseconds(5)) }
+            let before = count()
+            try await Task.sleep(for: .milliseconds(200))
+            if !channel.isWritable, count() == before { return before }
+        }
+    }
+
+    /// A frame as a client sends it: masked, here with a key of zero so that the payload is readable in a trace.
+    static func clientFrame(opcode: UInt8, _ payload: [UInt8]) -> HTTP2Frame.FramePayload {
+        var buffer = ByteBuffer()
+        buffer.writeInteger(0x80 | opcode)
+        if payload.count <= 125 {
+            buffer.writeInteger(0x80 | UInt8(payload.count))
+        } else if payload.count <= 0xFFFF {
+            buffer.writeInteger(UInt8(0x80 | 126))
+            buffer.writeInteger(UInt16(payload.count))
+        } else {
+            buffer.writeInteger(UInt8(0x80 | 127))
+            buffer.writeInteger(UInt64(payload.count))
+        }
+        buffer.writeInteger(UInt32(0))
+        buffer.writeBytes(payload)
+        return .data(.init(data: .byteBuffer(buffer), endStream: false))
+    }
+
+    /// Reads until the server ends or resets the stream, without answering anything it sends.
+    static func readToEnd(
+        _ inbound: NIOAsyncChannelInboundStream<HTTP2Frame.FramePayload>
+    ) async throws -> (frames: [ServerFrames.Frame], sawEnd: Bool, reset: NIOHTTP2.HTTP2ErrorCode?) {
+        var frames = ServerFrames()
+        var sawEnd = false
+        for try await payload in inbound {
+            switch payload {
+            case .data(let data):
+                frames.append(data)
+                sawEnd = sawEnd || data.endStream
+            case .rstStream(let code):
+                return (frames.all(), sawEnd, code)
+            default:
+                break
+            }
+        }
+        return (frames.all(), sawEnd, nil)
+    }
+}
+
+/// The WebSocket frames in the DATA frames a server sent. A server does not mask what it sends.
+struct ServerFrames {
+    struct Frame: Hashable {
+        var opcode: UInt8
+        var payload: [UInt8]
+    }
+
+    private var bytes: [UInt8] = []
+
+    mutating func append(_ data: HTTP2Frame.FramePayload.Data) {
+        if case .byteBuffer(let buffer) = data.data {
+            self.bytes.append(contentsOf: buffer.readableBytesView)
+        }
+    }
+
+    func all() -> [Frame] {
+        var frames: [Frame] = []
+        var rest = self.bytes[...]
+        while rest.count >= 2 {
+            let opcode = rest[rest.startIndex] & 0x0F
+            var length = Int(rest[rest.startIndex + 1] & 0x7F)
+            var header = 2
+            if length == 126, rest.count >= 4 {
+                length = Int(rest[rest.startIndex + 2]) << 8 | Int(rest[rest.startIndex + 3])
+                header = 4
+            } else if length == 127, rest.count >= 10 {
+                length = rest[(rest.startIndex + 2)..<(rest.startIndex + 10)].reduce(0) { $0 << 8 | Int($1) }
+                header = 10
+            }
+            guard rest.count >= header + length else { break }
+            frames.append(Frame(opcode: opcode, payload: Array(rest.dropFirst(header).prefix(length))))
+            rest = rest.dropFirst(header + length)
+        }
+        return frames
+    }
+}

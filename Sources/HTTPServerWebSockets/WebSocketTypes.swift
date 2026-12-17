@@ -93,7 +93,9 @@ extension NIOHTTPServer {
         /// Enables permessage-deflate negotiation when a codec is supplied.
         public var perMessageDeflate: WebSocketPerMessageDeflate?
 
-        /// Total budget from queuing the first Close through transport teardown.
+        /// How long the peer has to finish the closing handshake, counted from the first Close frame being queued.
+        /// A peer that takes longer has its connection closed or its stream reset. One that answers in time gets as
+        /// long again for the transport to end in order.
         public var closeTimeout: Duration
 
         public init(

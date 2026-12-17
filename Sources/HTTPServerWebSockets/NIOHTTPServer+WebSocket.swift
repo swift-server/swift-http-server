@@ -20,8 +20,11 @@ extension NIOHTTPServer {
     /// The messages a WebSocket peer sends.
     ///
     /// Iteration ends when the peer closes the WebSocket, and throws if the peer breaks the protocol or goes away
-    /// without closing. By default one iterator can consume up to eight buffered messages.
-    /// A ninth outstanding message causes the server to close the WebSocket.
+    /// without closing. Only one iterator can consume them.
+    ///
+    /// Up to eight messages are read ahead. A route that falls further behind than that holds the peer back: nothing
+    /// more is read until it takes a message. Control frames are read in order with messages, so a route that stops
+    /// taking messages also stops answering Pings and stops noticing the peer's Close.
     /// With read-ahead disabled, each call to next() requests exactly one message.
     public struct WebSocketInbound: AsyncSequence, Sendable {
         public typealias Element = WebSocketMessage
@@ -171,8 +174,9 @@ extension NIOHTTPServer.ResponseSender {
                 configuration: configuration,
                 deflateOffer: offer.deflateOffer
             )
-            // A route error can be reported after a clean 1011 exchange without resetting the stream.
-            do { return .success(try await connection.run(body)) } catch { return .failure(error) }
+            // A route error comes back as a value, after a clean 1011 exchange, so that it does not reset the stream.
+            // What `run` throws is the WebSocket itself failing, and letting that out of here is what resets it.
+            return try await connection.run(body)
         }
         return try outcome.get()
     }

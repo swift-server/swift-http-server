@@ -22,9 +22,9 @@ import NIOQUICHelpers
 
 @available(anyAppleOS 27.0, *)
 extension NIOHTTPServer {
-    /// A sendable, one-exchange escape hatch for a protocol's deadline or cancellation.
+    /// How the server ends one switched exchange: on a thrown error, on cancellation, and at its own deadlines.
     /// Aborting never closes the parent connection of a multiplexed stream.
-    public final class TunnelControl: Sendable {
+    final class TunnelControl: Sendable {
         private struct State {
             var channel: (any Channel)?
             var outputEnded = false
@@ -40,11 +40,6 @@ extension NIOHTTPServer {
         init(context: ProtocolSwitchContext) {
             self.state = Mutex(State(channel: context.channel))
             self.version = context.version
-        }
-
-        /// Safe to call repeatedly. Does nothing after the user closure returns.
-        public func abort() {
-            self.abort(internalDeadline: false)
         }
 
         func abort(internalDeadline: Bool) {
@@ -64,12 +59,6 @@ extension NIOHTTPServer {
             }
             #endif
             channel.close(promise: nil)
-        }
-
-        /// Shorten the remaining lifetime, including transport teardown. Once armed,
-        /// a deadline survives closure return. A retained handle cannot change it then.
-        public func limitLifetime(to duration: Duration) {
-            self.limitLifetime(to: duration, server: false)
         }
 
         func limitLifetime(to duration: Duration, server: Bool) {

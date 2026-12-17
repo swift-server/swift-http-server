@@ -137,6 +137,10 @@ extension NIOHTTPServer {
         #endif
 
         private var finished = false
+
+        /// Set when a read throws. Cancelling a read ends NIO's inbound sequence, and the next read would otherwise
+        /// find it finished and report that as the peer's end of stream.
+        private var failed = false
         private let control: TunnelControl
 
         init(
@@ -151,7 +155,7 @@ extension NIOHTTPServer {
         public mutating func read<Return: ~Copyable, Failure: Error>(
             body: (inout Buffer, consuming FinalElement?) async throws(Failure) -> Return
         ) async throws(EitherError<ReadFailure, Failure>) -> Return {
-            guard self.control.canRead else { throw .first(ChannelError.ioOnClosedChannel) }
+            guard self.control.canRead, !self.failed else { throw .first(ChannelError.ioOnClosedChannel) }
             self.buffer.removeAll()
 
             var finalElement: Void? = nil
@@ -162,7 +166,13 @@ extension NIOHTTPServer {
                 do {
                     part = try await self.iterator.next(isolation: #isolation)
                 } catch {
+                    self.failed = true
                     throw .first(error)
+                }
+                if part == nil, Task.isCancelled {
+                    // A task that was already cancelled gets `nil` rather than an error.
+                    self.failed = true
+                    throw .first(CancellationError())
                 }
 
                 switch part {
@@ -198,8 +208,9 @@ extension NIOHTTPServer {
 
         private let writer: NIOAsyncChannelOutboundWriter<HTTPResponsePart>
 
-        /// Can be retained by a concurrent task to interrupt blocked I/O.
-        public let control: TunnelControl
+        /// What ends this exchange. Nothing outside the server holds it: a tunnel is interrupted by cancelling the
+        /// task doing its I/O, and torn down by throwing from the closure it was handed to.
+        let control: TunnelControl
 
         #if UnstableHTTPDatagrams
         var datagrams: EventLoopFuture<HTTP3UnreliableDatagramStream>?
@@ -235,6 +246,16 @@ extension NIOHTTPServer {
             }
             try await self.control.finish(self.writer)
         }
+
+        /// Tears the exchange down now, instead of ending it in order as `finish` does: the connection is closed
+        /// over HTTP/1.1, and the stream is reset over HTTP/2 and HTTP/3.
+        ///
+        /// Throwing from the closure does the same once the closure has unwound. This is for the task that owns the
+        /// writer to release the transport while other work in the closure is still running. It takes the writer,
+        /// so it cannot be called from anywhere else, and it cannot interrupt a write: cancel the task for that.
+        public consuming func abort() {
+            self.control.abort(internalDeadline: false)
+        }
     }
 }
 
@@ -263,7 +284,11 @@ extension NIOHTTPServer.ResponseSender {
     ///   if still open and waits for stream termination up to the teardown deadline.
     ///
     /// The closure owns the byte streams. Finishing the writer leaves reads available.
-    /// An explicit abort, task cancellation or a thrown error tears down this exchange.
+    ///
+    /// Throwing from the closure, or cancelling the task that called this, tears down the exchange: the connection
+    /// is closed over HTTP/1.1, and the stream is reset over HTTP/2 and HTTP/3. A read or write that is waiting on
+    /// the peer is interrupted by cancelling the task it runs in, which is why a protocol that needs a deadline
+    /// reads and writes from child tasks.
     ///
     /// - Parameters:
     ///   - response: The response that accepts the switch, including any fields the new protocol requires.
