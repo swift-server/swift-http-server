@@ -32,18 +32,20 @@ struct TunnelLifetimeTests {
     @available(anyAppleOS 27.0, *)
     #if HTTP3
     @Test(
-        "finish sends EOF while the reader can still receive data",
+        "Sequential and concurrent writers half-close independently of input",
         .timeLimit(.minutes(1)),
-        arguments: [NIOHTTPServer.HTTPVersion.http2, .http3]
+        arguments: [NIOHTTPServer.HTTPVersion.http2, .http3],
+        [false, true]
     )
     #else
     @Test(
-        "finish sends EOF while the reader can still receive data",
+        "Sequential and concurrent writers half-close independently of input",
         .timeLimit(.minutes(1)),
-        arguments: [NIOHTTPServer.HTTPVersion.http2]
+        arguments: [NIOHTTPServer.HTTPVersion.http2],
+        [false, true]
     )
     #endif
-    func independentDirections(_ version: NIOHTTPServer.HTTPVersion) async throws {
+    func independentDirections(_ version: NIOHTTPServer.HTTPVersion, concurrent: Bool) async throws {
         let (server, client) = try TestHelpers.makeServerAndClientConfiguration(
             for: version,
             clientLogger: Logger(label: "client"),
@@ -64,6 +66,26 @@ struct TunnelLifetimeTests {
                     reader: reader,
                     teardownTimeout: .milliseconds(150)
                 ) { input, output in
+                    if concurrent {
+                        return try await output.withConcurrentIO(
+                            reader: input,
+                            read: { input in
+                                var input = input
+                                var bytes = UniqueArray<UInt8>()
+                                var tail: [UInt8] = []
+                                while let next = try await input.read(into: &bytes) {
+                                    for i in bytes.indices { tail.append(bytes[i]) }
+                                    input = next
+                                }
+                                sent.yield(tail)
+                            },
+                            write: { writer in
+                                var bytes = UniqueArray<UInt8>()
+                                bytes.append(42)
+                                try await writer.write(buffer: &bytes)
+                            }
+                        ) { _ in }
+                    }
                     var input = input
                     var final = UniqueArray<UInt8>()
                     final.append(42)
@@ -140,7 +162,7 @@ struct TunnelLifetimeTests {
                                 var buffer = UniqueArray<UInt8>()
                                 _ = try await input.read(into: &buffer)
                             },
-                            write: { _ in }
+                            write: { _ in try await Task.sleep(for: .seconds(30)) }
                         ) { group in
                             group.addTask {
                                 try await Task.sleep(for: .milliseconds(100))
@@ -335,7 +357,7 @@ extension TunnelLifetimeTests {
                             var buffer = UniqueArray<UInt8>()
                             _ = try await input.read(into: &buffer)
                         },
-                        write: { _ in }
+                        write: { _ in try await Task.sleep(for: .seconds(30)) }
                     ) { group in
                         group.addTask {
                             try await Task.sleep(for: .milliseconds(150))

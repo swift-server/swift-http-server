@@ -28,6 +28,7 @@ extension NIOHTTPServer {
         private struct State {
             var channel: (any Channel)?
             var outputEnded = false
+            var oneDirectionDone = false
             var inScope = true
             var aborted = false
             var invalidTrailers = false
@@ -106,6 +107,16 @@ extension NIOHTTPServer {
             guard self.state.withLock({ $0.inScope && !$0.aborted && !$0.outputEnded }) else {
                 throw ChannelError.ioOnClosedChannel
             }
+        }
+
+        /// Once both protocol callbacks return, even a flow-controlled EOF must be bounded.
+        /// A half-close by itself leaves the peer free to keep sending indefinitely.
+        func directionFinished() {
+            let bothDone = self.state.withLock { state in
+                defer { state.oneDirectionDone = true }
+                return state.oneDirectionDone
+            }
+            if bothDone { self.limitLifetime(to: self.teardownTimeout) }
         }
 
         func finish(_ writer: NIOAsyncChannelOutboundWriter<HTTPResponsePart>) async throws {

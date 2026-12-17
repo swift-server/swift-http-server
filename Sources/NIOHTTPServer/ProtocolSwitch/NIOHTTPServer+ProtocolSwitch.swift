@@ -300,8 +300,8 @@ extension NIOHTTPServer {
         }
 
         /// Consumes both halves and runs one structured child per direction alongside `body`.
-        /// The read child consumes its reader and the write child borrows the writer. Returning from both
-        /// starts bounded teardown even if `body` is still working. Throwing interrupts the other direction.
+        /// Returning from `write` half-closes output immediately, leaving `read` free to continue.
+        /// Returning from both starts bounded teardown even if `body` is still working. Throwing interrupts the other direction.
         /// The group is available to run protocol timers and other work scoped to this exchange.
         @_lifetime(copy self)
         public consuming func withConcurrentIO<Result>(
@@ -327,6 +327,7 @@ extension NIOHTTPServer {
                     let input = UpgradedReader(storage: storage.withLock { $0.take()! }, scope: token)
                     do {
                         try await read(input)
+                        control.directionFinished()
                     } catch {
                         control.abort(internalDeadline: true)
                         throw error
@@ -341,6 +342,9 @@ extension NIOHTTPServer {
                     #endif
                     do {
                         try await write(&output)
+                        try Task.checkCancellation()
+                        control.directionFinished()
+                        try await control.finish(writer)
                         for await _ in readerDone.stream {}
                         try Task.checkCancellation()
                         try await control.finishExchange(writer)
