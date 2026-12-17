@@ -68,6 +68,36 @@ struct WebSocketLifetimeTests {
     }
 
     @available(anyAppleOS 27.0, *)
+    @Test("AsyncReader delivers Close once and rejects another read", .timeLimit(.minutes(1)))
+    func readAfterClose() async throws {
+        try await Self.withWebSocket(configuration: .init()) { _, input, output in
+            var reader = input
+            try await output.close()
+            try await reader.read { buffer, close in
+                let empty = buffer.isEmpty
+                #expect(empty)
+                #expect(close?.code == 1000)
+            }
+            // The generic AsyncReader requirement is mutating. Only the consuming APIs
+            // rule out this second call at compile time.
+            do throws(EitherError<any Error, Never>) {
+                try await reader.read { _, _ in }
+                Issue.record("A read after Close succeeded")
+            } catch {
+                switch error {
+                case .first(let failure):
+                    #expect(failure as? NIOHTTPServer.WebSocketError == .closed)
+                }
+            }
+        } onExit: { error in
+            #expect(error == nil)
+        } body: { _, inbound, outbound in
+            let frames = try await Self.answerClose(inbound, outbound)
+            #expect(frames == [.init(opcode: 8, payload: [3, 232])])
+        }
+    }
+
+    @available(anyAppleOS 27.0, *)
     private static func answerClose(
         _ inbound: NIOAsyncChannelInboundStream<HTTP2Frame.FramePayload>,
         _ outbound: Frames
