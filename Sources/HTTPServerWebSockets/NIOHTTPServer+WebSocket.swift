@@ -281,7 +281,8 @@ extension NIOHTTPServer.ResponseSender {
             configuration.maxMessageSize >= 0, configuration.maxOutboundBufferSize >= 127,
             configuration.maxInboundBufferSize >= 0,
             configuration.maxInboundBufferSize >= configuration.maxMessageSize,
-            configuration.idleTimeout.map({ $0 > .zero }) ?? true,
+            configuration.pingInterval.map({ $0 > .zero }) ?? true, configuration.pongTimeout > .zero,
+            configuration.readIdleTimeout.map({ $0 > .zero }) ?? true,
             configuration.writeTimeout.map({ $0 > .zero }) ?? true,
             configuration.closeTimeout > .zero
         else { throw ProtocolSwitchError.invalidHandshake }

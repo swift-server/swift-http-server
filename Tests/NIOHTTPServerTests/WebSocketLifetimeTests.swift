@@ -523,7 +523,7 @@ struct WebSocketLifetimeTests {
         let (outcomes, result) = AsyncStream.makeStream(of: Bool.self)
         var configuration = NIOHTTPServer.WebSocketConfiguration()
         configuration.maxInboundBufferSize = 8 * configuration.maxMessageSize
-        configuration.idleTimeout = .milliseconds(600)
+        configuration.readIdleTimeout = .milliseconds(600)
         let size = configuration.maxMessageSize
         try await Self.withWebSocket(configuration: configuration) { _, messages, _ in
             for await _ in hold {}
@@ -549,6 +549,25 @@ struct WebSocketLifetimeTests {
             release.finish()
             let failed = await outcomes.first(where: { _ in true })
             #expect(failed == true)
+        }
+    }
+
+    @available(anyAppleOS 27.0, *)
+    @Test("Completed sends never renew the read idle timer", .timeLimit(.minutes(1)))
+    func oneWayIdle() async throws {
+        var configuration = NIOHTTPServer.WebSocketConfiguration()
+        configuration.readIdleTimeout = .milliseconds(500)
+        try await Self.withWebSocket(configuration: configuration) { _, _, writer in
+            for _ in 0..<80 {
+                try await writer.send("tick")
+                try await Task.sleep(for: .milliseconds(50))
+            }
+        } onExit: { error in
+            #expect(error != nil)
+        } body: { _, inbound, _ in
+            let (frames, _, reset) = try await Self.readToEnd(inbound)
+            #expect(frames.count > 1 && frames.count < 80)
+            #expect(reset == .cancel)
         }
     }
 

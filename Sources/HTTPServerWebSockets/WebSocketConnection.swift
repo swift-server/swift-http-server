@@ -50,8 +50,9 @@ extension NIOHTTPServer {
         private struct Output {
             var pending: [Frame] = []
             var byteCount = 0
-            var lastActivity = ContinuousClock.now
+            var lastRead = ContinuousClock.now
             var writeDeadline: ContinuousClock.Instant?
+            var probe: (payload: [UInt8], deadline: ContinuousClock.Instant)?
             var closing = false
             var stopped = false
             var closeWritten = false
@@ -69,11 +70,13 @@ extension NIOHTTPServer {
         private let closeDeadline = AsyncStream<ContinuousClock.Instant>.makeStream()
 
         private let inbox: WebSocketInbox
-        private let writeDeadlines:
+        private let writeDeadlines: Deadlines?
+        private let pongDeadlines: Deadlines?
+        private typealias Deadlines =
             (
                 stream: AsyncStream<ContinuousClock.Instant>,
                 continuation: AsyncStream<ContinuousClock.Instant>.Continuation
-            )?
+            )
 
         init(
             configuration: WebSocketConfiguration,
@@ -86,6 +89,8 @@ extension NIOHTTPServer {
             )
             self.writeDeadlines =
                 configuration.writeTimeout == nil ? nil : AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
+            self.pongDeadlines =
+                configuration.pingInterval == nil ? nil : AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
             let window = configuration.perMessageDeflate == nil ? nil : deflateOffer.map { $0.serverWindow ?? 15 }
             self.serverWindow = window
         }
@@ -117,11 +122,17 @@ extension NIOHTTPServer {
             ) { group in
                 group.addTask { await self.closeWhenServerShutsDown() }
                 group.addTask { try await self.enforceCloseTimeout() }
-                if let timeout = self.configuration.idleTimeout {
+                if let timeout = self.configuration.readIdleTimeout {
                     group.addTask { try await self.enforceIdleTimeout(timeout) }
                 }
                 if let deadlines = self.writeDeadlines {
-                    group.addTask { try await self.enforceWriteTimeout(deadlines.stream) }
+                    group.addTask { try await self.enforceTimeout(deadlines.stream) { $0.writeDeadline } }
+                }
+                if let interval = self.configuration.pingInterval, let deadlines = self.pongDeadlines {
+                    group.addTask {
+                        try await self.sendHeartbeats(interval: interval, deadlines: deadlines.continuation)
+                    }
+                    group.addTask { try await self.enforceTimeout(deadlines.stream) { $0.probe?.deadline } }
                 }
                 do {
                     let scope = WebSocketScope()
@@ -151,7 +162,7 @@ extension NIOHTTPServer {
         private func enforceIdleTimeout(_ timeout: Duration) async throws {
             while !Task.isCancelled {
                 guard
-                    let deadline = self.output.withLock({ $0.closing || $0.stopped ? nil : $0.lastActivity + timeout })
+                    let deadline = self.output.withLock({ $0.closing || $0.stopped ? nil : $0.lastRead + timeout })
                 else { return }
                 if deadline <= .now {
                     self.inbox.discardOnTimeout()
@@ -161,12 +172,42 @@ extension NIOHTTPServer {
             }
         }
 
-        /// Later writes have later deadlines. Keeping the newest signal suffices while the previous
-        /// sleep runs. A completed write clears its deadline even if the writer then goes idle.
-        private func enforceWriteTimeout(_ deadlines: AsyncStream<ContinuousClock.Instant>) async throws {
+        /// A separate deadline task can interrupt a probe even if the Ping itself is flow-controlled.
+        private func sendHeartbeats(
+            interval: Duration,
+            deadlines: AsyncStream<ContinuousClock.Instant>.Continuation
+        ) async throws {
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: interval) } catch { return }
+                let payload = Array(String(UInt64.random(in: .min ... .max)).utf8)
+                let deadline = ContinuousClock.now + self.configuration.pongTimeout
+                let send = self.output.withLock { state in
+                    guard !state.closing, !state.stopped, state.probe == nil else { return false }
+                    state.probe = (payload, deadline)
+                    return true
+                }
+                if !send {
+                    if self.output.withLock({ $0.closing || $0.stopped }) { return }
+                    continue
+                }
+                deadlines.yield(deadline)
+                do {
+                    try await self.sendPing(payload)
+                } catch let error as WebSocketError where error == .closed {
+                    return
+                }
+            }
+        }
+
+        /// Deadlines for a given operation only move forwards. Recheck the current operation
+        /// after waking so an old timer cannot expire a later write or heartbeat.
+        private func enforceTimeout(
+            _ deadlines: AsyncStream<ContinuousClock.Instant>,
+            current: @Sendable (Output) -> ContinuousClock.Instant?
+        ) async throws {
             for await deadline in deadlines {
                 do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
-                if self.output.withLock({ !$0.closing && !$0.stopped && $0.writeDeadline == deadline }) {
+                if self.output.withLock({ !$0.closing && !$0.stopped && current($0) == deadline }) {
                     self.inbox.discardOnTimeout()
                     throw WebSocketError.abnormalClosure
                 }
@@ -243,10 +284,9 @@ extension NIOHTTPServer {
                             self.writeDeadlines?.continuation.yield(deadline)
                         }
                         try await writer.write(buffer: &buffer)
-                        if frame.isClose || self.configuration.idleTimeout != nil || self.writeDeadlines != nil {
+                        if frame.isClose || self.writeDeadlines != nil {
                             self.output.withLock { state in
                                 state.writeDeadline = nil
-                                state.lastActivity = .now
                                 if frame.isClose { state.closeWritten = true }
                             }
                         }
@@ -384,7 +424,9 @@ extension NIOHTTPServer {
                     }
 
                 case .pong:
-                    ()
+                    self.output.withLock { state in
+                        if state.probe?.payload == frame.payload { state.probe = nil }
+                    }
 
                 case .close:
                     let close: WebSocketCloseFrame
@@ -428,8 +470,8 @@ extension NIOHTTPServer {
                 throw WebSocketError.abnormalClosure
             }
             reader = consume next
-            if !side.spare.isEmpty, self.configuration.idleTimeout != nil {
-                self.output.withLock { $0.lastActivity = .now }
+            if !side.spare.isEmpty, self.configuration.readIdleTimeout != nil {
+                self.output.withLock { $0.lastRead = .now }
             }
             side.decoder.append(side.spare.span)
             side.spare.removeAll()
