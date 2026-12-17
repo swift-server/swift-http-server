@@ -17,6 +17,7 @@ public import HTTPAPIs
 import NIOCore
 import NIOHTTPTypes
 import ServiceLifecycle
+import Synchronization
 
 /// An error thrown when an exchange cannot be switched to another protocol.
 public struct ProtocolSwitchError: Error, Hashable, Sendable, CustomStringConvertible {
@@ -114,15 +115,43 @@ extension NIOHTTPServer {
         }
     }
 
+    fileprivate struct Scope {}
+
     /// Reads the bytes of an exchange that has switched to another protocol.
     ///
     /// The final element is delivered when the peer stops sending: the connection closing over HTTP/1.1, the stream
     /// ending over HTTP/2 and HTTP/3.
-    public struct UpgradedReader: AsyncReader, ~Copyable {
+    public struct UpgradedReader: AsyncReader, ~Copyable, ~Escapable {
         public typealias ReadElement = UInt8
         public typealias Buffer = UniqueArray<UInt8>
         public typealias ReadFailure = any Error
         public typealias FinalElement = Void
+
+        fileprivate var storage: ReaderStorage
+
+        @_lifetime(borrow scope)
+        fileprivate init(storage: consuming sending ReaderStorage, scope: borrowing Scope) {
+            self.storage = storage
+        }
+
+        #if UnstableHTTPDatagrams
+        /// Claim the stream's negotiated datagram input once, if available.
+        public mutating func takeDatagramReader() async -> sending NIOHTTPServer.DatagramReader? {
+            await self.storage.takeDatagramReader()
+        }
+        #endif
+
+        public mutating func read<Return: ~Copyable, Failure: Error>(
+            body: (inout Buffer, consuming FinalElement?) async throws(Failure) -> Return
+        ) async throws(EitherError<ReadFailure, Failure>) -> Return {
+            try await self.storage.read(body: body)
+        }
+    }
+
+    fileprivate struct ReaderStorage: ~Copyable {
+        typealias Buffer = UpgradedReader.Buffer
+        typealias ReadFailure = UpgradedReader.ReadFailure
+        typealias FinalElement = UpgradedReader.FinalElement
 
         private var iterator: NIOAsyncChannelInboundStream<HTTPRequestPart>.AsyncIterator
 
@@ -146,7 +175,7 @@ extension NIOHTTPServer {
         /// Set when a read throws. Cancelling a read ends NIO's inbound sequence, and the next read would otherwise
         /// find it finished and report that as the peer's end of stream.
         private var failed = false
-        private let control: TunnelControl
+        let control: TunnelControl
 
         init(
             iterator: consuming sending NIOAsyncChannelInboundStream<HTTPRequestPart>.AsyncIterator,
@@ -208,7 +237,7 @@ extension NIOHTTPServer {
     /// Writes the bytes of an exchange that has switched to another protocol.
     ///
     /// Finishing sends EOF in this direction. The reader can still receive the peer's remaining bytes.
-    public struct UpgradedWriter: CallerAsyncWriter, ~Copyable {
+    public struct UpgradedWriter: CallerAsyncWriter, ~Copyable, ~Escapable {
         public typealias WriteElement = UInt8
         public typealias WriteFailure = any Error
         public typealias FinalElement = Void
@@ -229,7 +258,12 @@ extension NIOHTTPServer {
         }
         #endif
 
-        init(writer: NIOAsyncChannelOutboundWriter<HTTPResponsePart>, control: TunnelControl) {
+        @_lifetime(borrow scope)
+        fileprivate init(
+            writer: NIOAsyncChannelOutboundWriter<HTTPResponsePart>,
+            control: TunnelControl,
+            scope: borrowing Scope
+        ) {
             self.control = control
             self.writer = writer
         }
@@ -258,17 +292,74 @@ extension NIOHTTPServer {
         /// closes the HTTP/1.1 connection or waits for the peer's HTTP/2 or HTTP/3 stream end. The teardown
         /// timeout covers the final write and the wait. An earlier shutdown deadline still applies.
         /// To keep reading after sending EOF, use `finish(buffer:finalElement:)` instead.
-        public consuming func finishExchange() async throws {
+        public consuming func finishExchange(reader: consuming UpgradedReader) async throws {
+            guard reader.storage.control === self.control else { throw ProtocolSwitchError.requestStreamUnavailable }
             try await self.control.finishExchange(self.writer)
+        }
+
+        /// Consumes both halves and runs one structured child per direction alongside `body`.
+        /// Each child borrows exclusive access until it returns. The second return starts bounded
+        /// teardown, even if `body` is still working. Throwing interrupts the other direction.
+        /// The group is available to run protocol timers and other work scoped to this exchange.
+        public consuming func withConcurrentIO<Result>(
+            reader: consuming sending UpgradedReader,
+            read: @escaping @Sendable (inout UpgradedReader) async throws -> Void,
+            write: @escaping @Sendable (inout UpgradedWriter) async throws -> Void,
+            _ body: (inout ThrowingDiscardingTaskGroup<any Error>) async throws -> Result
+        ) async throws -> Result {
+            guard reader.storage.control === self.control else { throw ProtocolSwitchError.requestStreamUnavailable }
+            // Only the server transfers the iterator. Each public view is bound to its own child task.
+            let storage = Mutex<ReaderStorage?>(reader.storage)
+            let control = self.control
+            let writer = self.writer
+            #if UnstableHTTPDatagrams
+            let datagrams = self.datagrams
+            #endif
+            let readerDone = AsyncStream<Void>.makeStream()
+            let finished = AsyncStream<Void>.makeStream()
+            return try await withThrowingDiscardingTaskGroup(returning: Result.self) { group in
+                group.addTask {
+                    defer { readerDone.continuation.finish() }
+                    let token = Scope()
+                    var input = UpgradedReader(storage: storage.withLock { $0.take()! }, scope: token)
+                    do {
+                        try await read(&input)
+                    } catch {
+                        control.abort(internalDeadline: true)
+                        throw error
+                    }
+                }
+                group.addTask {
+                    defer { finished.continuation.finish() }
+                    let token = Scope()
+                    var output = UpgradedWriter(writer: writer, control: control, scope: token)
+                    #if UnstableHTTPDatagrams
+                    output.datagrams = datagrams
+                    #endif
+                    do {
+                        try await write(&output)
+                        for await _ in readerDone.stream {}
+                        try Task.checkCancellation()
+                        try await control.finishExchange(writer)
+                    } catch {
+                        control.abort(internalDeadline: true)
+                        throw error
+                    }
+                }
+                defer { group.cancelAll() }
+                let result = try await body(&group)
+                for await _ in finished.stream {}
+                return result
+            }
         }
 
         /// Tears the exchange down now, instead of ending it in order as `finish` does: the connection is closed
         /// over HTTP/1.1, and the stream is reset over HTTP/2 and HTTP/3.
         ///
-        /// Throwing from the closure does the same once the closure has unwound. This is for the task that owns the
-        /// writer to release the transport while other work in the closure is still running. It takes the writer,
-        /// so it cannot be called from anywhere else, and it cannot interrupt a write: cancel the task for that.
-        public consuming func abort() {
+        /// Like `finishExchange(reader:)`, this consumes both directions. A protocol running its
+        /// directions concurrently can interrupt a blocked operation by throwing from a sibling.
+        public consuming func abort(reader: consuming UpgradedReader) throws {
+            guard reader.storage.control === self.control else { throw ProtocolSwitchError.requestStreamUnavailable }
             self.control.abort(internalDeadline: false)
         }
     }
@@ -298,8 +389,9 @@ extension NIOHTTPServer.ResponseSender {
     ///   the response must have a successful status. On return the server finishes the local direction
     ///   if still open and waits for stream termination up to the teardown deadline.
     ///
-    /// The closure owns the byte streams. Finishing the writer leaves reads available. Calling
-    /// `finishExchange()` starts orderly teardown early. Returning from the closure joins that teardown.
+    /// Neither stream can escape the closure. Use `withConcurrentIO` for a task per direction.
+    /// Finishing only the writer leaves reads available. Calling
+    /// `finishExchange(reader:)` starts orderly teardown early. Returning from the closure joins that teardown.
     ///
     /// Throwing from the closure, or cancelling the task that called this, tears down the exchange: the connection
     /// is closed over HTTP/1.1, and the stream is reset over HTTP/2 and HTTP/3. A read or write that is waiting on
@@ -310,7 +402,7 @@ extension NIOHTTPServer.ResponseSender {
     ///   - response: The response that accepts the switch, including any fields the new protocol requires.
     ///   - reader: The request's reader. On HTTP/1.1 at most 16 KiB of unread request body is discarded.
     ///   - teardownTimeout: Bounds the final write and wait for peer FIN from the first call to
-    ///     `finishExchange()` or the return of the closure, whichever happens first.
+    ///     `finishExchange(reader:)` or the return of the closure, whichever happens first.
     ///   - body: The closure that speaks the new protocol. Throwing from it aborts the exchange.
     /// - Returns: The value `body` returns.
     /// - Throws: ``ProtocolSwitchError`` if the request did not ask to switch or `response` does not accept it, or
@@ -397,21 +489,19 @@ extension NIOHTTPServer.ResponseSender {
         return try await withTaskCancellationHandler {
             try await withGracefulShutdownHandler {
                 do {
+                    let scope = NIOHTTPServer.Scope()
+                    let iterator = transferred.swap(newValue: nil)!
                     #if UnstableHTTPDatagrams
-                    var input = NIOHTTPServer.UpgradedReader(
-                        iterator: transferred.swap(newValue: nil)!,
-                        control: control
-                    )
-                    var output = NIOHTTPServer.UpgradedWriter(writer: writer, control: control)
-                    input.datagrams = datagramInput
+                    var storage = NIOHTTPServer.ReaderStorage(iterator: iterator, control: control)
+                    storage.datagrams = datagramInput
+                    var output = NIOHTTPServer.UpgradedWriter(writer: writer, control: control, scope: scope)
                     output.datagrams = datagramOutput
-                    let result = try await body(input, output)
                     #else
-                    let result = try await body(
-                        NIOHTTPServer.UpgradedReader(iterator: transferred.swap(newValue: nil)!, control: control),
-                        NIOHTTPServer.UpgradedWriter(writer: writer, control: control)
-                    )
+                    let storage = NIOHTTPServer.ReaderStorage(iterator: iterator, control: control)
+                    let output = NIOHTTPServer.UpgradedWriter(writer: writer, control: control, scope: scope)
                     #endif
+                    let input = NIOHTTPServer.UpgradedReader(storage: storage, scope: scope)
+                    let result = try await body(input, output)
                     try await control.finishExchange(writer)
                     return result
                 } catch {

@@ -169,14 +169,12 @@ extension NIOHTTPServer.ResponseSender {
             teardownTimeout: configuration.closeTimeout
         ) { upgradedReader, upgradedWriter in
             let connection = NIOHTTPServer.WebSocketConnection(
-                reader: upgradedReader,
-                writer: upgradedWriter,
                 configuration: configuration,
                 deflateOffer: offer.deflateOffer
             )
             // A route error comes back as a value, after a clean 1011 exchange, so that it does not reset the stream.
             // What `run` throws is the WebSocket itself failing, and letting that out of here is what resets it.
-            return try await connection.run(body)
+            return try await connection.run(reader: upgradedReader, writer: upgradedWriter, body)
         }
         return try outcome.get()
     }

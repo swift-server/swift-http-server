@@ -22,7 +22,6 @@ import NIOHTTP2
 import NIOHTTPTypes
 import NIOPosix
 import ServiceLifecycleTestKit
-import Synchronization
 import Testing
 
 @testable import NIOHTTPServer
@@ -133,23 +132,22 @@ struct TunnelLifetimeTests {
                     teardownTimeout: .milliseconds(250)
                 ) { input, output in
                     if mode == .explicitMissingFIN {
-                        try await output.finishExchange()
+                        try await output.finishExchange(reader: input)
                         Issue.record("Teardown returned successfully without a peer FIN")
-                    }
-                    if mode == .cancelledRead {
+                    } else if mode == .cancelledRead {
                         // Only cancelling the task that is reading interrupts the read, so the reader moves to a
                         // child task. The deadline throwing is what cancels it, and what tears the tunnel down.
-                        let input = Mutex<NIOHTTPServer.UpgradedReader?>(input)
-                        try await withThrowingTaskGroup(of: Void.self) { group in
-                            group.addTask {
-                                guard var input = input.withLock({ $0.take() }) else { return }
+                        try await output.withConcurrentIO(
+                            reader: input,
+                            read: { input in
                                 try await input.read { _, _ in }
-                            }
+                            },
+                            write: { _ in }
+                        ) { group in
                             group.addTask {
                                 try await Task.sleep(for: .milliseconds(100))
                                 throw TestError.intentional
                             }
-                            try await group.next()
                         }
                     }
                 }
@@ -330,18 +328,18 @@ extension TunnelLifetimeTests {
                     return try await sender.sendAndFinish(.init(status: .ok))
                 }
                 defer { signal.yield(true) }
-                try await sender.switchProtocols(.init(status: .ok), reader: reader) { input, _ in
-                    let input = Mutex<NIOHTTPServer.UpgradedReader?>(input)
-                    try await withThrowingTaskGroup(of: Void.self) { group in
-                        group.addTask {
-                            guard var input = input.withLock({ $0.take() }) else { return }
+                try await sender.switchProtocols(.init(status: .ok), reader: reader) { input, output in
+                    try await output.withConcurrentIO(
+                        reader: input,
+                        read: { input in
                             try await input.read { _, _ in }
-                        }
+                        },
+                        write: { _ in }
+                    ) { group in
                         group.addTask {
                             try await Task.sleep(for: .milliseconds(150))
                             throw TestError.intentional
                         }
-                        try await group.next()
                     }
                 }
             }
@@ -441,11 +439,11 @@ extension TunnelLifetimeTests {
             server: server,
             serverHandler: HTTPServerClosureRequestHandler { _, context, reader, sender in
                 let channel = context.channel
-                try await sender.switchProtocols(.init(status: .ok), reader: reader) { _, output in
-                    let output = Mutex<NIOHTTPServer.UpgradedWriter?>(output)
-                    try await withThrowingTaskGroup(of: Void.self) { group in
-                        group.addTask {
-                            guard var output = output.withLock({ $0.take() }) else { return }
+                try await sender.switchProtocols(.init(status: .ok), reader: reader) { input, output in
+                    try await output.withConcurrentIO(
+                        reader: input,
+                        read: { _ in },
+                        write: { output in
                             var count = 0
                             defer { sent.yield(count) }
                             let block = [UInt8](repeating: 42, count: 32768)
@@ -456,6 +454,7 @@ extension TunnelLifetimeTests {
                                 try await channel.eventLoop.submit {}.get()
                             }
                         }
+                    ) { group in
                         group.addTask {
                             // Let the event loop drain the enqueued writes and apply flow control.
                             for _ in 0..<200 where channel.isWritable {
@@ -465,7 +464,6 @@ extension TunnelLifetimeTests {
                             #expect(!channel.isWritable)
                             throw TestError.intentional
                         }
-                        try await group.next()
                     }
                 }
             }

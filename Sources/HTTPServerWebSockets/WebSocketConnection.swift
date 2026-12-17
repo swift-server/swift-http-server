@@ -26,12 +26,10 @@ extension NIOHTTPServer {
     /// holds the peer back through the transport's flow control. The cost is that a Ping or Close sent behind those
     /// messages is not seen until the route catches up.
     ///
-    /// Nothing here reaches into the transport. The tasks that read and write are children of ``run(_:)``'s task
-    /// group, so a deadline or a failed write ends the WebSocket by throwing from a sibling task: that cancels the
-    /// group, cancellation interrupts whichever of them is waiting on the peer, and the error leaves `run`.
+    /// The server scopes each direction to a child task. A timeout or a failed write cancels the group,
+    /// interrupting blocked I/O. Returning from both directions starts teardown independently of the route.
     final class WebSocketConnection: Sendable {
         fileprivate struct ReadSide: ~Copyable {
-            var reader: UpgradedReader
             var decoder: WebSocketFrameDecoder
 
             /// The message being reassembled from fragments, if one has been started.
@@ -64,11 +62,8 @@ extension NIOHTTPServer {
 
         private let configuration: WebSocketConfiguration
         private let serverWindow: Int?
-        private let reader: Mutex<ReadSide?>
-        private let writer: Mutex<UpgradedWriter?>
         private let output = Mutex(Output())
         private let wakeWriter = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        private let writerDone = AsyncStream<Void>.makeStream()
 
         /// Yields once, when the first Close frame is queued, which is when the close timeout starts.
         private let closeDeadline = AsyncStream<ContinuousClock.Instant>.makeStream()
@@ -80,8 +75,6 @@ extension NIOHTTPServer {
         private let reading = Mutex(false)
 
         init(
-            reader: consuming sending UpgradedReader,
-            writer: consuming sending UpgradedWriter,
             configuration: WebSocketConfiguration,
             deflateOffer: WebSocketDeflateOffer?
         ) {
@@ -89,16 +82,6 @@ extension NIOHTTPServer {
             self.demand = configuration.readAhead ? nil : AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
             let window = configuration.perMessageDeflate == nil ? nil : deflateOffer.map { $0.serverWindow ?? 15 }
             self.serverWindow = window
-            self.reader = Mutex(
-                ReadSide(
-                    reader: reader,
-                    decoder: WebSocketFrameDecoder(
-                        maxPayloadSize: configuration.maxMessageSize,
-                        allowCompression: window != nil
-                    )
-                )
-            )
-            self.writer = Mutex(writer)
         }
 
         var peerClose: WebSocketCloseFrame? {
@@ -132,30 +115,29 @@ extension NIOHTTPServer {
         /// - Throws: If the WebSocket itself failed: the transport refused a write, or the peer did not finish the
         ///   closing handshake in time. Throwing is what asks the transport to tear the exchange down.
         func run<Result>(
+            reader: consuming sending UpgradedReader,
+            writer: consuming sending UpgradedWriter,
             _ body: (WebSocketInbound, WebSocketOutbound) async throws -> Result
         ) async throws -> Swift.Result<Result, any Error> {
-            // A discarding group is cancelled as soon as one of its tasks throws.
-            try await withThrowingDiscardingTaskGroup(returning: Swift.Result<Result, any Error>.self) { group in
-                group.addTask { try await self.runWriter() }
-                group.addTask { try await self.runReader() }
+            try await writer.withConcurrentIO(
+                reader: reader,
+                read: self.runReader,
+                write: self.runWriter
+            ) { group in
                 group.addTask { await self.closeWhenServerShutsDown() }
                 group.addTask { try await self.enforceCloseTimeout() }
-                defer { group.cancelAll() }
                 do {
                     let result = try await body(WebSocketInbound(connection: self), WebSocketOutbound(connection: self))
-                    await self.close(code: .normalClosure)
+                    try? await self.sendClose(code: .normalClosure, reason: "")
                     return .success(result)
                 } catch {
-                    await self.close(code: error is CancellationError ? .goingAway : .internalError)
+                    try? await self.sendClose(
+                        code: error is CancellationError ? .goingAway : .internalError,
+                        reason: ""
+                    )
                     return .failure(error)
                 }
             }
-        }
-
-        private func close(code: WebSocketCloseCode) async {
-            try? await self.sendClose(code: code, reason: "")
-            // Do not cancel the writer while it is waiting for the peer's transport finish.
-            for await _ in self.writerDone.stream {}
         }
 
         private func closeWhenServerShutsDown() async {
@@ -172,8 +154,13 @@ extension NIOHTTPServer {
             }
         }
 
-        private func runReader() async throws {
-            guard var side = self.reader.withLock({ $0.take() }) else { return }
+        private func runReader(_ reader: inout UpgradedReader) async throws {
+            var side = ReadSide(
+                decoder: WebSocketFrameDecoder(
+                    maxPayloadSize: self.configuration.maxMessageSize,
+                    allowCompression: self.serverWindow != nil
+                )
+            )
             do {
                 var demand = self.demand?.stream.makeAsyncIterator()
                 while true {
@@ -183,7 +170,7 @@ extension NIOHTTPServer {
                         if await demand?.next() == nil { demand = nil }
                         try Task.checkCancellation()
                     }
-                    guard let message = try await self.readMessage(from: &side) else { break }
+                    guard let message = try await self.readMessage(from: &side, reader: &reader) else { break }
                     // Waits while the route is behind. A message offered once this side is closing is dropped.
                     _ = await self.inbox.offer(message)
                     try Task.checkCancellation()
@@ -220,12 +207,8 @@ extension NIOHTTPServer {
             }
         }
 
-        private func runWriter() async throws {
-            defer {
-                self.stopWriter()
-                self.writerDone.continuation.finish()
-            }
-            guard var writer = self.writer.withLock({ $0.take() }) else { return }
+        private func runWriter(_ writer: inout UpgradedWriter) async throws {
+            defer { self.stopWriter() }
             var buffer = UniqueArray<UInt8>()
             var failure: (any Error)?
             frames: for await _ in self.wakeWriter.stream {
@@ -248,13 +231,10 @@ extension NIOHTTPServer {
                     }
                 }
                 if self.output.withLock({ $0.handshakeComplete }) {
-                    // This task still owns the writer. Hand teardown to the server now, even if the route is busy.
-                    try await writer.finishExchange()
                     return
                 }
             }
 
-            writer.abort()
             if let failure { throw failure }
         }
 
@@ -344,7 +324,10 @@ extension NIOHTTPServer {
             try await self.write(WebSocketFrameEncoder.closeFrame(code: code.rawValue, reason: reason), isClose: true)
         }
 
-        private func readMessage(from side: inout ReadSide) async throws -> WebSocketMessage? {
+        private func readMessage(
+            from side: inout ReadSide,
+            reader: inout UpgradedReader
+        ) async throws -> WebSocketMessage? {
             while true {
                 let frame: WebSocketFrame?
                 do {
@@ -357,7 +340,7 @@ extension NIOHTTPServer {
                     guard !side.reachedEnd else {
                         throw WebSocketError.abnormalClosure
                     }
-                    try await self.fill(&side)
+                    try await self.fill(&side, reader: &reader)
                     continue
                 }
 
@@ -410,14 +393,14 @@ extension NIOHTTPServer {
         }
 
         /// Reads more bytes from the peer into the decoder.
-        private func fill(_ side: inout ReadSide) async throws {
+        private func fill(_ side: inout ReadSide, reader: inout UpgradedReader) async throws {
             var incoming = UniqueArray<UInt8>()
             swap(&incoming, &side.spare)
 
             // The closure only swaps buffers, so that it captures nothing but these two locals.
             var reachedEnd = false
             do {
-                try await side.reader.read { buffer, finalElement in
+                try await reader.read { buffer, finalElement in
                     reachedEnd = finalElement != nil
                     swap(&buffer, &incoming)
                 }
