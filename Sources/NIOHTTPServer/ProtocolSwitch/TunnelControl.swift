@@ -103,6 +103,12 @@ extension NIOHTTPServer {
             self.state.withLock { $0.inScope && !$0.aborted }
         }
 
+        /// The peer closed our sending direction. Further data writes must fail, but an
+        /// empty finish no longer needs to send EOF and must leave input available.
+        func outputClosed() {
+            self.state.withLock { $0.outputEnded = true }
+        }
+
         func checkOpen() throws {
             guard self.state.withLock({ $0.inScope && !$0.aborted && !$0.outputEnded }) else {
                 throw ChannelError.ioOnClosedChannel

@@ -32,6 +32,7 @@ final class ClientClosedMonitor: ChannelDuplexHandler, RemovableChannelHandler {
     private var receivedEnd = false
     private var closingUpgrade = false
     var onInvalidTrailers: (() -> Void)?
+    var onOutputClosed: (() -> Void)?
 
     private let clientClosed: AsyncStream<Void>.Continuation
 
@@ -82,6 +83,13 @@ final class ClientClosedMonitor: ChannelDuplexHandler, RemovableChannelHandler {
         // If the TCP peer finished first, sending our own EOF can make the channel inactive
         // before the explicit close reaches this handler.
         if !self.isStream, case ChannelEvent.inputClosed = event { self.receivedEnd = true }
+        // NIOHTTP3 reports STOP_SENDING as outputClosed. For a switched CONNECT the peer
+        // can still send data and FIN. Don't cancel the final read when that FIN arrives.
+        if self.connect, self.accepted, let onOutputClosed = self.onOutputClosed, case ChannelEvent.outputClosed = event
+        {
+            self.sentEnd = true
+            onOutputClosed()
+        }
         context.fireUserInboundEventTriggered(event)
     }
 

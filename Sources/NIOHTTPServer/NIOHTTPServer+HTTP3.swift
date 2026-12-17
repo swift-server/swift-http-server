@@ -551,10 +551,6 @@ extension NIOHTTPServer {
             expectMultipleRequests: false
         )
 
-        // Opt into half-closure semantics for STOP_SENDING, so that frame half-closes our write
-        // side and arrives as a `QUICStopSendingEvent` instead of tearing the stream down.
-        try streamChannel.syncOptions?.setOption(.halfCloseOnStopSending, value: true)
-
         // Reports this stream going inactive, so an in-flight request handler can be cancelled. The paired
         // stream is returned alongside the channel, for the request handling to race against.
         let (clientClosed, clientClosedContinuation) = AsyncStream<Void>.makeStream()

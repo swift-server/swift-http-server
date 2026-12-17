@@ -257,9 +257,10 @@ extension NIOHTTPServer {
             try await self.writer.write(.body(ByteBuffer(draining: &buffer)))
         }
 
+        /// Finish sending while keeping input available. If an HTTP/3 peer has already
+        /// stopped receiving, there is no EOF left to write. Sending data still fails.
         @_lifetime(copy self)
         public consuming func finish() async throws -> UpgradeCompletion<Void> {
-            try self.control.checkOpen()
             try await self.control.finish(self.writer)
             return UpgradeCompletion(self, ())
         }
@@ -268,8 +269,8 @@ extension NIOHTTPServer {
         public consuming func finish<Buffer: RangeReplaceableContainer<WriteElement> & ~Copyable>(
             buffer: inout Buffer
         ) async throws -> UpgradeCompletion<Void> where Buffer.Element: ~Copyable {
-            try self.control.checkOpen()
             if !buffer.isEmpty {
+                try self.control.checkOpen()
                 try await self.writer.write(.body(ByteBuffer(draining: &buffer)))
             }
             return try await self.finish()
@@ -535,6 +536,11 @@ extension NIOHTTPServer.ResponseSender {
             try await context.channel.eventLoop.submit { [weak control] in
                 let monitor = try context.channel.pipeline.syncOperations.handler(type: ClientClosedMonitor.self)
                 monitor.onInvalidTrailers = { [weak control] in control?.receivedInvalidTrailers() }
+                #if HTTP3
+                if context.version == .http3 {
+                    monitor.onOutputClosed = { [weak control] in control?.outputClosed() }
+                }
+                #endif
             }.get()
         }
         // Over HTTP/1.1 this write is what makes `HTTP1ProtocolSwitchHandler` swap the pipeline over. Everything

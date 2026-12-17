@@ -27,6 +27,10 @@ import Testing
 
 @testable import NIOHTTPServer
 
+#if HTTP3
+import NIOQUICHelpers
+#endif
+
 @Suite
 struct TunnelLifetimeTests {
     enum WriteMode: CaseIterable, Sendable {
@@ -315,6 +319,98 @@ extension TunnelLifetimeTests {
     }
 
     #if HTTP3
+    private final class OutputClosedObserver: ChannelInboundHandler {
+        typealias InboundIn = NIOAny
+        let signal: AsyncStream<Void>.Continuation
+
+        init(_ signal: AsyncStream<Void>.Continuation) {
+            self.signal = signal
+        }
+
+        func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
+            if case ChannelEvent.outputClosed = event { self.signal.yield(()) }
+            context.fireUserInboundEventTriggered(event)
+        }
+
+        func channelInactive(context: ChannelHandlerContext) {
+            self.signal.finish()
+            context.fireChannelInactive()
+        }
+    }
+
+    @available(anyAppleOS 27.0, *)
+    @Test("An HTTP/3 CONNECT peer can still send after STOP_SENDING ends the server's output", .timeLimit(.minutes(1)))
+    func http3StopSending() async throws {
+        let (server, client) = try TestHelpers.makeServerAndClientConfiguration(
+            for: .http3,
+            clientLogger: Logger(label: "client"),
+            serverLogger: Logger(label: "server")
+        )
+        let (stopped, stop) = AsyncStream.makeStream(of: Void.self)
+        enum Stage: Sendable { case finished, readToEOF }
+        let (events, event) = AsyncStream.makeStream(of: Stage.self)
+        try await TestHelpers.withClientServerConnection(
+            clientConfiguration: client,
+            server: server,
+            serverHandler: HTTPServerClosureRequestHandler { _, context, reader, sender in
+                defer { event.finish() }
+                let channel = context.channel
+                try await channel.eventLoop.submit {
+                    try channel.pipeline.syncOperations.addHandler(OutputClosedObserver(stop))
+                }.get()
+                try await sender.switchProtocols(.init(status: .ok), reader: reader) { input, output in
+                    let closed: Void? = await stopped.first(where: { _ in true })
+                    try #require(closed != nil)
+                    var output = output
+                    var rejected = UniqueArray<UInt8>()
+                    rejected.append(1)
+                    do {
+                        try await output.write(buffer: &rejected)
+                        Issue.record("Data write succeeded after STOP_SENDING")
+                    } catch {
+                        #expect(error as? ChannelError == .ioOnClosedChannel)
+                    }
+                    let completion = try await output.finish()
+                    event.yield(.finished)
+                    var bytes = UniqueArray<UInt8>()
+                    var reader = input
+                    var values: [UInt8] = []
+                    while let next = try await reader.read(into: &bytes) {
+                        for i in bytes.indices { values.append(bytes[i]) }
+                        reader = next
+                    }
+                    #expect(values == [42])
+                    return completion
+                }
+                event.yield(.readToEOF)
+            }
+        ) { _, connection in
+            let stream = try await connection.makeRequestChannel(expectedHTTPVersion: .http3)
+            try await stream.executeThenClose { inbound, outbound in
+                try await outbound.write(
+                    .head(.init(method: .connect, scheme: nil, authority: "localhost:443", path: nil))
+                )
+                var response = inbound.makeAsyncIterator()
+                let head = try await response.next()
+                try #require(head == .head(.init(status: .ok)))
+                let code = try #require(QUICApplicationErrorCode(HTTP3ErrorCode.noError.rawValue))
+                try await stream.channel.eventLoop.submit {
+                    stream.channel.pipeline.syncOperations.triggerUserOutboundEvent(
+                        QUICStopSendingEvent(code: code),
+                        promise: nil
+                    )
+                }.get()
+                var results = events.makeAsyncIterator()
+                let finished = await results.next()
+                try #require(finished == .finished)
+                try await outbound.write(.body(ByteBuffer(bytes: [42])))
+                try await outbound.write(.end(nil))
+                let outcome = await results.next()
+                #expect(outcome == .readToEOF)
+            }
+        }
+    }
+
     @available(anyAppleOS 27.0, *)
     @Test("Trailing HEADERS on an established HTTP/3 CONNECT close the connection", .timeLimit(.minutes(1)))
     func http3Trailers() async throws {
