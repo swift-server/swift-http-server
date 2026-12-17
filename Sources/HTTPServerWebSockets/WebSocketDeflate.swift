@@ -12,6 +12,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+import HTTPTypes
 public import NIOHTTPServer
 
 @available(anyAppleOS 27.0, *)
@@ -47,49 +48,73 @@ struct WebSocketDeflateOffer: Hashable, Sendable {
         return value
     }
 
-    static func negotiate(_ fields: [String]) -> Self? {
+    /// RFC 6455 §9.1 requires valid syntax for the entire list, including unsupported extensions
+    /// and offers following the first usable one. Only a well-formed offer can be declined individually.
+    static func negotiate(_ fields: [String]) throws -> Self? {
+        var selected: Self?
+        var foundExtension = false
         for field in fields {
-            // A comma in another extension's quoted parameter is not an offer boundary.
-            var quoted = false
-            var escaped = false
-            var start = field.startIndex
-            for index in field.indices {
-                let c = field[index]
-                if escaped {
-                    escaped = false
-                } else if quoted && c == "\\" {
-                    escaped = true
-                } else if c == "\"" {
-                    quoted.toggle()
-                } else if !quoted && c == "," {
-                    if let offer = Self(field[start..<index]) { return offer }
-                    start = field.index(after: index)
+            // Even a quoted value must unescape to a token. A comma or semicolon inside the quotes
+            // would violate that rule and leave an unterminated value when split here.
+            for item in field.split(separator: ",") where !item.trimOWS.isEmpty {
+                var parts = item.split(separator: ";", omittingEmptySubsequences: false).makeIterator()
+                guard let name = parts.next()?.trimOWS, HTTPField.Name(String(name)) != nil else {
+                    throw ProtocolSwitchError.invalidHandshake
+                }
+                foundExtension = true
+                var parameters: [(Substring, String?)] = []
+                while let part = parts.next() {
+                    let pair = part.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+                    let key = pair[0].trimOWS
+                    guard HTTPField.Name(String(key)) != nil else { throw ProtocolSwitchError.invalidHandshake }
+                    let value = pair.count == 2 ? try Self.parameterValue(pair[1].trimOWS) : nil
+                    parameters.append((key, value))
+                }
+                if selected == nil, name == "permessage-deflate" {
+                    selected = Self(parameters)
                 }
             }
-            if !quoted, let offer = Self(field[start...]) { return offer }
         }
-        return nil
+        guard fields.isEmpty || foundExtension else { throw ProtocolSwitchError.invalidHandshake }
+        return selected
     }
 
-    private init?(_ offer: Substring) {
-        let parts = offer.split(separator: ";", omittingEmptySubsequences: false)
-        guard parts.first?.trimOWS == "permessage-deflate" else { return nil }
+    private static func parameterValue(_ raw: Substring) throws -> String {
+        let token: String
+        if raw.first == "\"" {
+            guard raw.count >= 2, raw.last == "\"" else { throw ProtocolSwitchError.invalidHandshake }
+            var chars = raw.dropFirst().dropLast().makeIterator()
+            var value = ""
+            while let c = chars.next() {
+                if c == "\\" {
+                    guard let escaped = chars.next() else { throw ProtocolSwitchError.invalidHandshake }
+                    value.append(escaped)
+                } else {
+                    value.append(c)
+                }
+            }
+            token = value
+        } else {
+            token = String(raw)
+        }
+        guard HTTPField.Name(token) != nil else { throw ProtocolSwitchError.invalidHandshake }
+        return token
+    }
+
+    private init?(_ parameters: [(Substring, String?)]) {
         var seen: Set<Substring> = []
         var window: Int?
-        for part in parts.dropFirst() {
-            let pair = part.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-            let key = pair[0].trimOWS
+        for (key, value) in parameters {
             guard seen.insert(key).inserted else { return nil }
             switch key {
             case "server_no_context_takeover", "client_no_context_takeover":
-                guard pair.count == 1 else { return nil }
-            case "client_max_window_bits" where pair.count == 1:
+                guard value == nil else { return nil }
+            case "client_max_window_bits" where value == nil:
                 continue
             case "server_max_window_bits", "client_max_window_bits":
-                guard pair.count == 2 else { return nil }
-                var value = pair[1].trimOWS
-                if value.first == "\"", value.last == "\"" { value = value.dropFirst().dropLast() }
-                guard let bits = Int(value), (8...15).contains(bits), String(bits) == value else { return nil }
+                guard let value, let bits = Int(value), (8...15).contains(bits), String(bits) == value else {
+                    return nil
+                }
                 // We do not constrain the client's window. zlib's raw encoder requires at least 9.
                 if key == "server_max_window_bits" {
                     guard bits >= 9 else { return nil }

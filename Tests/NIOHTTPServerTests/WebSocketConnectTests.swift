@@ -47,7 +47,8 @@ struct WebSocketConnectTests {
             (name + "; client_max_window_bits=16", nil),
             (name + "; server_no_context_takeover=1", nil),
             (name + "; client_no_context_takeover; client_no_context_takeover", nil),
-            ("other; key=\"x, permessage-deflate, y\"", nil),
+            ("other; key=\"value\"", nil),
+            (name + "; server_max_window_bits=\"\\9\"", accepted + "; server_max_window_bits=9"),
             (name + "; unknown, " + name + "; server_max_window_bits=\"9\"", accepted + "; server_max_window_bits=9"),
         ]
         for (value, expected) in offers {
@@ -59,6 +60,24 @@ struct WebSocketConnectTests {
             #expect(offer.response().headerFields[.secWebSocketExtensions] == nil)
             let response = offer.response(configuration: configuration)
             #expect(response.headerFields[.secWebSocketExtensions] == expected, "Offer: \(value)")
+        }
+    }
+
+    @available(anyAppleOS 27.0, *)
+    @Test("Malformed extension syntax invalidates the whole handshake")
+    func malformedExtensions() {
+        for field in [
+            "other; key=", "other; key=\"\"", "other; key=\"x, permessage-deflate, y\"",
+            "other; key=\"bad value\"", "bad name", "other;", "other; =value", "other; key=\"unterminated",
+            "other; key=\"bad\\\"", "permessage-deflate, other; key=", "other; key=, permessage-deflate",
+        ] {
+            var request = HTTPRequest(method: .connect, scheme: "https", authority: "localhost", path: "/")
+            request.extendedConnectProtocol = "websocket"
+            request.headerFields[.secWebSocketVersion] = "13"
+            request.headerFields[.secWebSocketExtensions] = field
+            #expect(NIOHTTPServer.WebSocketUpgradeRequest(request, httpVersion: .http2) == nil, "\(field)")
+            request.headerFields[values: .secWebSocketExtensions] = ["permessage-deflate", field]
+            #expect(NIOHTTPServer.WebSocketUpgradeRequest(request, httpVersion: .http2) == nil, "\(field)")
         }
     }
 

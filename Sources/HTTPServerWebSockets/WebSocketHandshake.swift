@@ -115,7 +115,13 @@ extension NIOHTTPServer {
                 !offers.isEmpty || request.headerFields[.secWebSocketProtocol] == nil
             else { return nil }
             self.subprotocols = offers
-            self.deflateOffer = WebSocketDeflateOffer.negotiate(request.headerFields[values: .secWebSocketExtensions])
+            do {
+                self.deflateOffer = try WebSocketDeflateOffer.negotiate(
+                    request.headerFields[values: .secWebSocketExtensions]
+                )
+            } catch {
+                return nil
+            }
         }
 
         /// The response that accepts this request.
