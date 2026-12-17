@@ -113,6 +113,8 @@ struct WebSocketConnectTests {
     @Test("WebSocket survives the body deadline", .timeLimit(.minutes(1)), arguments: [NIOHTTPServer.HTTPVersion.http2])
     #endif
     func echo(_ version: NIOHTTPServer.HTTPVersion) async throws {
+        // The body timer starts at the request head. Allow time to schedule the handshake under load.
+        let bodyTimeout = Duration.seconds(2)
         let (hold, release) = AsyncStream.makeStream(of: Void.self)
         let (canEcho, pongSeen) = AsyncStream<Void>.makeStream()
         var (server, client) = try TestHelpers.makeServerAndClientConfiguration(
@@ -120,7 +122,7 @@ struct WebSocketConnectTests {
             clientLogger: Logger(label: "WebSocketConnectTests.client"),
             serverLogger: Logger(label: "WebSocketConnectTests.server")
         ) { configuration in
-            configuration.connectionTimeouts.readBody = .milliseconds(200)
+            configuration.connectionTimeouts.readBody = bodyTimeout
             if version == .http2 {
                 configuration.supportedHTTPVersions = [.http2(config: .init(enableConnectProtocol: true))]
             }
@@ -173,8 +175,9 @@ struct WebSocketConnectTests {
             #expect(response.headerFields[.contentLength] == nil)
             #expect(response.headerFields[.secWebSocketAccept] == nil)
 
+            // Wait a full body timeout *after* acceptance before sending any tunnel data.
+            try await Task.sleep(for: bodyTimeout)
             // Hold the echo until the protocol has answered Ping independently of the route.
-            try await Task.sleep(for: .milliseconds(450))
             let frames: [UInt8] = [0x81, 0x82, 1, 2, 3, 4, 105, 107, 0x89, 0x80, 1, 2, 3, 4]
             try await outbound.write(.body(ByteBuffer(bytes: frames)))
             var echo: [UInt8] = []

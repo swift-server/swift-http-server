@@ -178,7 +178,8 @@ struct TunnelLifetimeTests {
                 try await sender.switchProtocols(
                     .init(status: .ok),
                     reader: reader,
-                    teardownTimeout: .milliseconds(250)
+                    // Let END_STREAM reach the peer before the missing-FIN deadline resets the stream.
+                    teardownTimeout: .seconds(1)
                 ) { input, output in
                     if mode == .explicitMissingFIN {
                         let finished = try await output.finishExchange(reader: input)
