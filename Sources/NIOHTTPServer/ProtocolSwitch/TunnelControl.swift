@@ -36,10 +36,12 @@ extension NIOHTTPServer {
 
         private let state: Mutex<State>
         private let version: HTTPVersion
+        private let teardownTimeout: Duration
 
-        init(context: ProtocolSwitchContext) {
+        init(context: ProtocolSwitchContext, teardownTimeout: Duration) {
             self.state = Mutex(State(channel: context.channel))
             self.version = context.version
+            self.teardownTimeout = teardownTimeout
         }
 
         func abort(internalDeadline: Bool) {
@@ -61,9 +63,9 @@ extension NIOHTTPServer {
             channel.close(promise: nil)
         }
 
-        func limitLifetime(to duration: Duration, server: Bool) {
+        func limitLifetime(to duration: Duration) {
             let previous = self.state.withLock { state -> Scheduled<Void>? in
-                guard state.inScope || server, let channel = state.channel else { return nil }
+                guard let channel = state.channel else { return nil }
                 let deadline = NIODeadline.now() + TimeAmount(max(.zero, duration))
                 if let existing = state.deadline, existing <= deadline { return nil }
                 let previous = state.timer
@@ -74,10 +76,6 @@ extension NIOHTTPServer {
                 return previous
             }
             previous?.cancel()
-        }
-
-        func leaveScope() {
-            self.state.withLock { $0.inScope = false }
         }
 
         func release() {
@@ -118,11 +116,32 @@ extension NIOHTTPServer {
             }
         }
 
-        func waitForStreamEnd(on channel: any Channel) async throws {
-            // NIOAsyncChannel.finish triggers close(.output). On a live HTTP/2 stream this
-            // means RST_STREAM, even after .end has sent END_STREAM. Defer it until both FINs.
-            try await channel.closeFuture.get()
-            if self.state.withLock({ $0.aborted }) { throw CancellationError() }
+        /// The writer and the returning switch closure share one final write, deadline and channel close.
+        func finishExchange(_ writer: NIOAsyncChannelOutboundWriter<HTTPResponsePart>) async throws {
+            let (channel, start) = try self.state.withLock { state in
+                guard !state.aborted else { throw CancellationError() }
+                let start = state.inScope
+                state.inScope = false
+                return (state.channel, start)
+            }
+            guard let channel else { return }
+            try await withTaskCancellationHandler {
+                if start {
+                    // The final write itself can be blocked by flow control.
+                    self.limitLifetime(to: self.teardownTimeout)
+                    try await self.finish(writer)
+                    if self.version == .plaintextHTTP1_1 || self.version == .http1_1 {
+                        channel.close(promise: nil)
+                    }
+                }
+                // Closing a live HTTP/2 channel after sending END_STREAM would reset the stream.
+                // Let the stream finish in both directions, even if the route is still running.
+                try await channel.closeFuture.get()
+                self.release()
+                if self.state.withLock({ $0.aborted }) { throw CancellationError() }
+            } onCancel: {
+                self.abort(internalDeadline: true)
+            }
         }
     }
 }

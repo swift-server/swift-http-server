@@ -29,6 +29,7 @@ final class ClientClosedMonitor: ChannelDuplexHandler, RemovableChannelHandler {
     private var accepted = false
     private var sentEnd = false
     private var receivedEnd = false
+    private var closingUpgrade = false
 
     private let clientClosed: AsyncStream<Void>.Continuation
 
@@ -49,20 +50,36 @@ final class ClientClosedMonitor: ChannelDuplexHandler, RemovableChannelHandler {
     }
 
     func write(context: ChannelHandlerContext, data: NIOAny, promise: EventLoopPromise<Void>?) {
-        if self.connect {
+        if self.connect || !self.isStream {
             switch self.unwrapOutboundIn(data) {
-            case .head(let response): self.accepted = response.status.kind == .successful
-            case .end: self.sentEnd = true
+            case .head(let response):
+                self.accepted =
+                    self.connect ? response.status.kind == .successful : response.status == .switchingProtocols
+            case .end: self.sentEnd = self.accepted
             case .body: break
             }
         }
         context.write(data, promise: promise)
     }
 
+    func close(context: ChannelHandlerContext, mode: CloseMode, promise: EventLoopPromise<Void>?) {
+        // The writer can finish an upgraded connection while the handler continues running.
+        // A half-close alone still leaves the handler interested in a client disconnect.
+        if !self.isStream, self.sentEnd, mode == .all { self.closingUpgrade = true }
+        context.close(mode: mode, promise: promise)
+    }
+
+    func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
+        // If the TCP peer finished first, sending our own EOF can make the channel inactive
+        // before the explicit close reaches this handler.
+        if !self.isStream, case ChannelEvent.inputClosed = event { self.receivedEnd = true }
+        context.fireUserInboundEventTriggered(event)
+    }
+
     func channelInactive(context: ChannelHandlerContext) {
         // A completed tunnel also becomes inactive. Cancelling the operation here
         // races its final read and can discard a successful handler result.
-        if !(self.accepted && self.sentEnd && self.receivedEnd) {
+        if !self.closingUpgrade && !(self.accepted && self.sentEnd && self.receivedEnd) {
             self.clientClosed.yield()
         }
         context.fireChannelInactive()

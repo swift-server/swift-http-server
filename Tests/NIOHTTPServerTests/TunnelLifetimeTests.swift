@@ -59,7 +59,11 @@ struct TunnelLifetimeTests {
                     sent.finish()
                     completion.finish()
                 }
-                try await sender.switchProtocols(.init(status: .ok), reader: reader) { input, output in
+                try await sender.switchProtocols(
+                    .init(status: .ok),
+                    reader: reader,
+                    teardownTimeout: .milliseconds(150)
+                ) { input, output in
                     var input = input
                     var final = UniqueArray<UInt8>()
                     final.append(42)
@@ -86,6 +90,8 @@ struct TunnelLifetimeTests {
             try #require(body == .body(ByteBuffer(bytes: [42])))
             let end = try await response.next()
             try #require(end == .end(nil))
+            // A half-close must not start the exchange teardown clock.
+            try await Task.sleep(for: .milliseconds(300))
             try await outbound.write(.body(ByteBuffer(bytes: [73])))
             try await outbound.write(.end(nil))
             let delivered = await values.first(where: { _ in true })
@@ -96,13 +102,13 @@ struct TunnelLifetimeTests {
     }
 
     @available(anyAppleOS 27.0, *)
-    enum Termination: Sendable { case cancelledRead, missingFIN }
+    enum Termination: Sendable { case cancelledRead, missingFIN, explicitMissingFIN }
 
     @available(anyAppleOS 27.0, *)
     @Test(
         "An HTTP/2 tunnel torn down by a throw or a missing FIN leaves the connection usable",
         .timeLimit(.minutes(1)),
-        arguments: [Termination.cancelledRead, .missingFIN]
+        arguments: [Termination.cancelledRead, .missingFIN, .explicitMissingFIN]
     )
     func interruptTunnel(mode: Termination) async throws {
         let (server, client) = try TestHelpers.makeServerAndClientConfiguration(
@@ -121,7 +127,11 @@ struct TunnelLifetimeTests {
                     .init(status: .ok),
                     reader: reader,
                     teardownTimeout: .milliseconds(250)
-                ) { input, _ in
+                ) { input, output in
+                    if mode == .explicitMissingFIN {
+                        try await output.finishExchange()
+                        Issue.record("Teardown returned successfully without a peer FIN")
+                    }
                     if mode == .cancelledRead {
                         // Only cancelling the task that is reading interrupts the read, so the reader moves to a
                         // child task. The deadline throwing is what cancels it, and what tears the tunnel down.
@@ -208,6 +218,10 @@ extension TunnelLifetimeTests {
                         sent.yield(result)
                     }
                 }
+                if !serverFirst {
+                    try Task.checkCancellation()
+                    sent.yield([])
+                }
             }
         ) { (address: NIOHTTPServer.SocketAddress) in
             let port = try #require(address.port)
@@ -238,7 +252,11 @@ extension TunnelLifetimeTests {
                 while let part = try await iterator.next() { result += String(buffer: part) }
                 try #require(result.hasPrefix("HTTP/1.1 101 "))
                 try #require(result.hasSuffix("\r\n\r\n*"))
-                if !serverFirst { return }
+                if !serverFirst {
+                    let completed = await values.first(where: { _ in true })
+                    #expect(completed == [], "A completed HTTP/1.1 tunnel should return to its handler")
+                    return
+                }
                 try await outbound.write(ByteBuffer(bytes: [73]))
                 let delivered = await values.first(where: { _ in true })
                 #expect(delivered == [73])

@@ -208,9 +208,7 @@ extension NIOHTTPServer {
 
         private let writer: NIOAsyncChannelOutboundWriter<HTTPResponsePart>
 
-        /// What ends this exchange. Nothing outside the server holds it: a tunnel is interrupted by cancelling the
-        /// task doing its I/O, and torn down by throwing from the closure it was handed to.
-        let control: TunnelControl
+        private let control: TunnelControl
 
         #if UnstableHTTPDatagrams
         var datagrams: EventLoopFuture<HTTP3UnreliableDatagramStream>?
@@ -245,6 +243,16 @@ extension NIOHTTPServer {
                 try await self.writer.write(.body(ByteBuffer(draining: &buffer)))
             }
             try await self.control.finish(self.writer)
+        }
+
+        /// Ends the whole exchange in order while the switch closure can continue running.
+        ///
+        /// Call this once the protocol is done reading. The server stops accepting reads, finishes output and
+        /// closes the HTTP/1.1 connection or waits for the peer's HTTP/2 or HTTP/3 stream end. The teardown
+        /// timeout covers the final write and the wait. An earlier shutdown deadline still applies.
+        /// To keep reading after sending EOF, use `finish(buffer:finalElement:)` instead.
+        public consuming func finishExchange() async throws {
+            try await self.control.finishExchange(self.writer)
         }
 
         /// Tears the exchange down now, instead of ending it in order as `finish` does: the connection is closed
@@ -283,7 +291,8 @@ extension NIOHTTPServer.ResponseSender {
     ///   the response must have a successful status. On return the server finishes the local direction
     ///   if still open and waits for stream termination up to the teardown deadline.
     ///
-    /// The closure owns the byte streams. Finishing the writer leaves reads available.
+    /// The closure owns the byte streams. Finishing the writer leaves reads available. Calling
+    /// `finishExchange()` starts orderly teardown early. Returning from the closure joins that teardown.
     ///
     /// Throwing from the closure, or cancelling the task that called this, tears down the exchange: the connection
     /// is closed over HTTP/1.1, and the stream is reset over HTTP/2 and HTTP/3. A read or write that is waiting on
@@ -293,7 +302,8 @@ extension NIOHTTPServer.ResponseSender {
     /// - Parameters:
     ///   - response: The response that accepts the switch, including any fields the new protocol requires.
     ///   - reader: The request's reader. On HTTP/1.1 at most 16 KiB of unread request body is discarded.
-    ///   - teardownTimeout: Bounds the final write and wait for peer FIN after the closure returns.
+    ///   - teardownTimeout: Bounds the final write and wait for peer FIN from the first call to
+    ///     `finishExchange()` or the return of the closure, whichever happens first.
     ///   - body: The closure that speaks the new protocol. Throwing from it aborts the exchange.
     /// - Returns: The value `body` returns.
     /// - Throws: ``ProtocolSwitchError`` if the request did not ask to switch or `response` does not accept it, or
@@ -362,7 +372,7 @@ extension NIOHTTPServer.ResponseSender {
         // written after it is ordered behind it, so it is bytes of the new protocol by the time it gets there.
         try await self.writer.write(.head(response))
 
-        let control = NIOHTTPServer.TunnelControl(context: context)
+        let control = NIOHTTPServer.TunnelControl(context: context, teardownTimeout: teardownTimeout)
         var transferred = Disconnected<NIOHTTPServer.Reader.Iterator?>(value: iterator)
         let writer = self.writer
         // Once accepted, only the tunnel can end this exchange. The HTTP error path must
@@ -387,13 +397,7 @@ extension NIOHTTPServer.ResponseSender {
                         NIOHTTPServer.UpgradedWriter(writer: writer, control: control)
                     )
                     #endif
-                    control.leaveScope()
-                    // The implicit final write can itself be blocked by flow control.
-                    control.limitLifetime(to: teardownTimeout, server: true)
-                    try await control.finish(writer)
-                    if case .connectStream = context.kind {
-                        try await control.waitForStreamEnd(on: context.channel)
-                    }
+                    try await control.finishExchange(writer)
                     return result
                 } catch {
                     control.abort(internalDeadline: true)
@@ -401,7 +405,7 @@ extension NIOHTTPServer.ResponseSender {
                 }
             } onGracefulShutdown: {
                 if let limit = context.shutdownTimeout {
-                    control.limitLifetime(to: limit, server: true)
+                    control.limitLifetime(to: limit)
                 }
             }
         } onCancel: {
