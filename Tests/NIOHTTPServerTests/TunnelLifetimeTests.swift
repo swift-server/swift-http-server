@@ -29,23 +29,36 @@ import Testing
 
 @Suite
 struct TunnelLifetimeTests {
+    enum WriteMode: CaseIterable, Sendable {
+        case sequential, concurrent, generic, delegated
+    }
+
+    @available(anyAppleOS 27.0, *)
+    private static func sendFinalByte<W: CallerAsyncWriter & ~Copyable & ~Escapable>(
+        _ writer: consuming W
+    ) async throws where W.WriteElement == UInt8, W.FinalElement == Void {
+        var bytes = UniqueArray<UInt8>()
+        bytes.append(42)
+        try await writer.finish(buffer: &bytes, finalElement: ())
+    }
+
     @available(anyAppleOS 27.0, *)
     #if HTTP3
     @Test(
-        "Sequential and concurrent writers half-close independently of input",
+        "Sequential, concurrent and delegated writers half-close independently of input",
         .timeLimit(.minutes(1)),
         arguments: [NIOHTTPServer.HTTPVersion.http2, .http3],
-        [false, true]
+        WriteMode.allCases
     )
     #else
     @Test(
-        "Sequential and concurrent writers half-close independently of input",
+        "Sequential, concurrent and delegated writers half-close independently of input",
         .timeLimit(.minutes(1)),
         arguments: [NIOHTTPServer.HTTPVersion.http2],
-        [false, true]
+        WriteMode.allCases
     )
     #endif
-    func independentDirections(_ version: NIOHTTPServer.HTTPVersion, concurrent: Bool) async throws {
+    func independentDirections(_ version: NIOHTTPServer.HTTPVersion, mode: WriteMode) async throws {
         let (server, client) = try TestHelpers.makeServerAndClientConfiguration(
             for: version,
             clientLogger: Logger(label: "client"),
@@ -66,7 +79,7 @@ struct TunnelLifetimeTests {
                     reader: reader,
                     teardownTimeout: .milliseconds(150)
                 ) { input, output in
-                    if concurrent {
+                    if mode == .concurrent {
                         return try await output.withConcurrentIO(
                             reader: input,
                             read: { input in
@@ -87,9 +100,23 @@ struct TunnelLifetimeTests {
                         ) { _ in }
                     }
                     var input = input
-                    var final = UniqueArray<UInt8>()
-                    final.append(42)
-                    let finished = try await output.finish(buffer: &final)
+                    let finished: NIOHTTPServer.UpgradeCompletion<Void>
+                    if mode == .generic {
+                        finished = try await output.finish { writer in
+                            try await Self.sendFinalByte(writer)
+                        }
+                    } else if mode == .delegated {
+                        finished = try await output.finish { writer in
+                            var writer = writer
+                            var bytes = UniqueArray<UInt8>()
+                            bytes.append(42)
+                            try await writer.write(buffer: &bytes)
+                        }
+                    } else {
+                        var final = UniqueArray<UInt8>()
+                        final.append(42)
+                        finished = try await output.finish(buffer: &final)
+                    }
                     var bytes = UniqueArray<UInt8>()
                     var tail: [UInt8] = []
                     while let next = try await input.read(into: &bytes) {

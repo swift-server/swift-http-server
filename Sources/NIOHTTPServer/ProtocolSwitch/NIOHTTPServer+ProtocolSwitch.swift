@@ -275,8 +275,27 @@ extension NIOHTTPServer {
             return try await self.finish()
         }
 
-        /// Protocol witness for CallerAsyncWriter. Generic code can borrow the writer for writes.
-        /// Use finish(buffer:) to obtain the completion needed to return from a switch.
+        /// Delegate output to a consuming operation such as a generic CallerAsyncWriter algorithm.
+        /// On success send EOF if the operation hasn't already done so. Input remains available.
+        /// The result is bound to this switch, even if the algorithm returns Void.
+        @_lifetime(copy self)
+        public consuming func finish<Result>(
+            using operation: (consuming sending UpgradedWriter) async throws -> Result
+        ) async throws -> UpgradeCompletion<Result> {
+            let scope = Scope()
+            #if UnstableHTTPDatagrams
+            var output = UpgradedWriter(writer: self.writer, control: self.control, scope: scope)
+            output.datagrams = self.datagrams
+            #else
+            let output = UpgradedWriter(writer: self.writer, control: self.control, scope: scope)
+            #endif
+            let result = try await operation(output)
+            try await self.control.finish(self.writer)
+            return UpgradeCompletion(self, result)
+        }
+
+        /// Protocol witness for CallerAsyncWriter. Use finish(using:) when a generic algorithm
+        /// consumes the writer and finishes through this witness.
         public consuming func finish<Buffer: RangeReplaceableContainer<WriteElement> & ~Copyable>(
             buffer: inout Buffer,
             finalElement: consuming Void
