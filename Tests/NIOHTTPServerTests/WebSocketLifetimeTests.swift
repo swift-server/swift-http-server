@@ -31,10 +31,10 @@ import Testing
 @Suite
 struct WebSocketLifetimeTests {
     @available(anyAppleOS 27.0, *)
-    @Test("A stalled consumer holds the peer back instead of closing the WebSocket", .timeLimit(.minutes(1)))
-    func stalledConsumer() async throws {
-        let messageCount = 256
-        let messageSize = 32 << 10
+    @Test("A stalled consumer applies count and byte backpressure", .timeLimit(.minutes(1)), arguments: [false, true])
+    func stalledConsumer(largeMessages: Bool) async throws {
+        let messageCount = largeMessages ? 8 : 256
+        let messageSize = largeMessages ? 1 << 20 : 32 << 10
         let (hold, release) = AsyncStream.makeStream(of: Void.self)
         let (counts, received) = AsyncStream.makeStream(of: Int.self)
 
@@ -73,8 +73,12 @@ struct WebSocketLifetimeTests {
 
                 // The peer's writes stop completing once every buffer between it and the route is full.
                 let stalledAt = try await Self.waitUntilHeldBack(channel) { written.withLockedValue { $0 } }
-                // Eight messages are read ahead, and a few more fit in the buffers on the way.
-                #expect(stalledAt < 64, "Nothing held the peer back: it got \(stalledAt) messages through")
+                // With 1 MiB payloads the default 4 MiB limit must stall the sender before the eighth.
+                // Small messages hit the count limit first, with some extra in transport buffers.
+                #expect(
+                    stalledAt < (largeMessages ? 8 : 64),
+                    "Nothing held the peer back: it got \(stalledAt) messages through"
+                )
 
                 release.yield()
                 var frames = ServerFrames()
@@ -355,6 +359,75 @@ struct WebSocketLifetimeTests {
             #expect(reset == .cancel)
             #expect(elapsed >= .milliseconds(200))
             #expect(elapsed < .seconds(1), "The stream stayed open for \(elapsed), until the route returned")
+        }
+    }
+
+    @available(anyAppleOS 27.0, *)
+    @Test("Idle timeout releases a stalled route with eight maximum-size messages", .timeLimit(.minutes(1)))
+    func idleWithFullInbox() async throws {
+        let (hold, release) = AsyncStream.makeStream(of: Void.self)
+        let (outcomes, result) = AsyncStream.makeStream(of: Bool.self)
+        var configuration = NIOHTTPServer.WebSocketConfiguration()
+        configuration.readAhead = true
+        configuration.maxInboundBufferSize = 8 * configuration.maxMessageSize
+        configuration.idleTimeout = .milliseconds(600)
+        let size = configuration.maxMessageSize
+        try await Self.withWebSocket(configuration: configuration) { _, messages, _ in
+            for await _ in hold {}
+            // Retaining the sequence after timeout must not retain the backlog.
+            var iterator = messages.makeAsyncIterator()
+            do {
+                let message = try await iterator.next()
+                #expect(message == nil, "A queued message survived the timeout")
+            } catch {
+                #expect(error as? NIOHTTPServer.WebSocketError == .abnormalClosure)
+            }
+        } onExit: { error in
+            result.yield(error != nil)
+        } body: { _, inbound, outbound in
+            defer { release.finish() }
+            let message = [UInt8](repeating: 42, count: size)
+            for _ in 0..<8 {
+                try await outbound.write(Self.clientFrame(opcode: 2, message))
+            }
+            let (frames, _, reset) = try await Self.readToEnd(inbound)
+            #expect(frames.isEmpty)
+            #expect(reset == .cancel)
+            release.finish()
+            let failed = await outcomes.first(where: { _ in true })
+            #expect(failed == true)
+        }
+    }
+
+    @available(anyAppleOS 27.0, *)
+    @Test("Write deadline interrupts a blocked send without queuing Close", .timeLimit(.minutes(1)))
+    func activeWriteTimeout() async throws {
+        let (results, result) = AsyncStream.makeStream(of: (Int, Duration).self)
+        var configuration = NIOHTTPServer.WebSocketConfiguration()
+        configuration.writeTimeout = .milliseconds(300)
+        try await Self.withWebSocket(configuration: configuration) { channel, _, outbound in
+            let block = [UInt8](repeating: 42, count: 32 << 10)
+            var sent = 0
+            while sent < 512 {
+                let start = ContinuousClock.now
+                do {
+                    try await outbound.send(binary: block)
+                } catch {
+                    result.yield((sent, start.duration(to: .now)))
+                    throw error
+                }
+                sent += 1
+                try await channel.eventLoop.submit {}.get()
+            }
+        } onExit: { error in
+            #expect(error != nil)
+            result.finish()
+        } body: { _, _, _ in
+            let outcome = await results.first(where: { _ in true })
+            let (sent, elapsed) = try #require(outcome)
+            #expect(sent > 0 && sent < 512)
+            #expect(elapsed >= .milliseconds(300))
+            #expect(elapsed < .seconds(2))
         }
     }
 

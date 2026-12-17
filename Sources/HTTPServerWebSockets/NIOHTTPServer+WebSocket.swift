@@ -152,6 +152,10 @@ extension NIOHTTPServer.ResponseSender {
         guard let context = self.protocolSwitchRequest,
             let offer = NIOHTTPServer.WebSocketUpgradeRequest(context.request, httpVersion: context.version),
             configuration.maxMessageSize >= 0, configuration.maxOutboundBufferSize >= 127,
+            configuration.maxInboundBufferSize >= 0,
+            !configuration.readAhead || configuration.maxInboundBufferSize >= configuration.maxMessageSize,
+            configuration.idleTimeout.map({ $0 > .zero }) ?? true,
+            configuration.writeTimeout.map({ $0 > .zero }) ?? true,
             configuration.closeTimeout > .zero
         else { throw ProtocolSwitchError.invalidHandshake }
         let selected = response.headerFields[.secWebSocketProtocol]

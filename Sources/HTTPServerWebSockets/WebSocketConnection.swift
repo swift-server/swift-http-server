@@ -52,6 +52,8 @@ extension NIOHTTPServer {
         private struct Output {
             var pending: [Frame] = []
             var byteCount = 0
+            var lastActivity = ContinuousClock.now
+            var writeDeadline: ContinuousClock.Instant?
             var closing = false
             var stopped = false
             var closeWritten = false
@@ -70,7 +72,12 @@ extension NIOHTTPServer {
 
         /// By default the route asks for each message. Enabling read-ahead removes this demand gate.
         private let demand: (stream: AsyncStream<Void>, continuation: AsyncStream<Void>.Continuation)?
-        private let inbox = WebSocketInbox(capacity: 8)
+        private let inbox: WebSocketInbox
+        private let writeDeadlines:
+            (
+                stream: AsyncStream<ContinuousClock.Instant>,
+                continuation: AsyncStream<ContinuousClock.Instant>.Continuation
+            )?
         private let claimed = Mutex(false)
         private let reading = Mutex(false)
 
@@ -79,6 +86,12 @@ extension NIOHTTPServer {
             deflateOffer: WebSocketDeflateOffer?
         ) {
             self.configuration = configuration
+            self.inbox = WebSocketInbox(
+                maxBytes: configuration.readAhead ? configuration.maxInboundBufferSize : configuration.maxMessageSize,
+                maxMessageSize: configuration.maxMessageSize
+            )
+            self.writeDeadlines =
+                configuration.writeTimeout == nil ? nil : AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
             self.demand = configuration.readAhead ? nil : AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
             let window = configuration.perMessageDeflate == nil ? nil : deflateOffer.map { $0.serverWindow ?? 15 }
             self.serverWindow = window
@@ -126,6 +139,12 @@ extension NIOHTTPServer {
             ) { group in
                 group.addTask { await self.closeWhenServerShutsDown() }
                 group.addTask { try await self.enforceCloseTimeout() }
+                if let timeout = self.configuration.idleTimeout {
+                    group.addTask { try await self.enforceIdleTimeout(timeout) }
+                }
+                if let deadlines = self.writeDeadlines {
+                    group.addTask { try await self.enforceWriteTimeout(deadlines.stream) }
+                }
                 do {
                     let result = try await body(WebSocketInbound(connection: self), WebSocketOutbound(connection: self))
                     try? await self.sendClose(code: .normalClosure, reason: "")
@@ -143,6 +162,33 @@ extension NIOHTTPServer {
         private func closeWhenServerShutsDown() async {
             do { try await gracefulShutdown() } catch { return }
             try? await self.sendClose(code: .goingAway, reason: "")
+        }
+
+        /// Sleep to the current deadline, then recheck it. Activity can only move it later, so
+        /// incoming data does not create timers or wake a task on every read.
+        private func enforceIdleTimeout(_ timeout: Duration) async throws {
+            while !Task.isCancelled {
+                guard
+                    let deadline = self.output.withLock({ $0.closing || $0.stopped ? nil : $0.lastActivity + timeout })
+                else { return }
+                if deadline <= .now {
+                    self.inbox.discardOnTimeout()
+                    throw WebSocketError.abnormalClosure
+                }
+                do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+            }
+        }
+
+        /// Later writes have later deadlines. Keeping the newest signal suffices while the previous
+        /// sleep runs. A completed write clears its deadline even if the writer then goes idle.
+        private func enforceWriteTimeout(_ deadlines: AsyncStream<ContinuousClock.Instant>) async throws {
+            for await deadline in deadlines {
+                do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+                if self.output.withLock({ !$0.closing && !$0.stopped && $0.writeDeadline == deadline }) {
+                    self.inbox.discardOnTimeout()
+                    throw WebSocketError.abnormalClosure
+                }
+            }
         }
 
         /// Gives the peer `closeTimeout` to finish the closing handshake, counted from the first Close frame queued.
@@ -172,7 +218,7 @@ extension NIOHTTPServer {
                     }
                     guard let message = try await self.readMessage(from: &side, reader: &reader) else { break }
                     // Waits while the route is behind. A message offered once this side is closing is dropped.
-                    _ = await self.inbox.offer(message)
+                    await self.inbox.offer(message)
                     try Task.checkCancellation()
                 }
                 self.inbox.finish()
@@ -215,8 +261,19 @@ extension NIOHTTPServer {
                 while let frame = self.takeFrame() {
                     do {
                         buffer.append(copying: frame.bytes.span)
+                        if let timeout = self.configuration.writeTimeout {
+                            let deadline = ContinuousClock.now + timeout
+                            self.output.withLock { $0.writeDeadline = deadline }
+                            self.writeDeadlines?.continuation.yield(deadline)
+                        }
                         try await writer.write(buffer: &buffer)
-                        if frame.isClose { self.output.withLock { $0.closeWritten = true } }
+                        if frame.isClose || self.configuration.idleTimeout != nil || self.writeDeadlines != nil {
+                            self.output.withLock { state in
+                                state.writeDeadline = nil
+                                state.lastActivity = .now
+                                if frame.isClose { state.closeWritten = true }
+                            }
+                        }
                         frame.completion.resume()
                     } catch is CancellationError where Task.isCancelled {
                         // The group was cancelled while flow control held this write. Whatever cancelled it has
@@ -410,6 +467,9 @@ extension NIOHTTPServer {
                 }
             }
 
+            if !incoming.isEmpty, self.configuration.idleTimeout != nil {
+                self.output.withLock { $0.lastActivity = .now }
+            }
             side.decoder.append(incoming.span)
             incoming.removeAll()
             swap(&incoming, &side.spare)
