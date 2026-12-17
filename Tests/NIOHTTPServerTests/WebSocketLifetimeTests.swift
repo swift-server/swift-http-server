@@ -98,6 +98,29 @@ struct WebSocketLifetimeTests {
     }
 
     @available(anyAppleOS 27.0, *)
+    @Test("UTF-8 bytes use the text opcode and reject invalid scalars without writing")
+    func textBytes() async throws {
+        try await Self.withWebSocket(configuration: .init()) { _, _, output in
+            await #expect(throws: NIOHTTPServer.WebSocketError.invalidPayloadData) {
+                try await output.send(text: [0xC0, 0xAF])
+            }
+            try await output.send(text: [0, 0xE2, 0x82, 0xAC].dropFirst())
+            try await output.send(text: [])
+        } onExit: { error in
+            #expect(error == nil)
+        } body: { _, inbound, outbound in
+            let frames = try await Self.answerClose(inbound, outbound)
+            #expect(
+                frames == [
+                    .init(opcode: 1, payload: [0xE2, 0x82, 0xAC]),
+                    .init(opcode: 1, payload: []),
+                    .init(opcode: 8, payload: [3, 232]),
+                ]
+            )
+        }
+    }
+
+    @available(anyAppleOS 27.0, *)
     private static func answerClose(
         _ inbound: NIOAsyncChannelInboundStream<HTTP2Frame.FramePayload>,
         _ outbound: Frames

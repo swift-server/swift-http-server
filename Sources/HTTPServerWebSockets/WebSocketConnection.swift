@@ -379,6 +379,16 @@ extension NIOHTTPServer {
             try await self.sendData(.text, payload: text.utf8)
         }
 
+        func send(textBytes bytes: some Collection<UInt8>) async throws {
+            let payload = Array(bytes)
+            do {
+                _ = try UTF8Span(validating: payload.span)
+            } catch {
+                throw WebSocketError.invalidPayloadData
+            }
+            try await self.sendData(.text, payload: payload)
+        }
+
         func send(binary: some Collection<UInt8>) async throws {
             try await self.sendData(.binary, payload: binary)
         }

@@ -158,6 +158,11 @@ extension NIOHTTPServer {
             try await self.connection.send(text: text)
         }
 
+        /// Send validated UTF-8 bytes as text without constructing a String.
+        public borrowing func send(text bytes: some Collection<UInt8>) async throws {
+            try await self.connection.send(textBytes: bytes)
+        }
+
         public borrowing func send(_ bytes: some Collection<UInt8>) async throws {
             try await self.connection.send(binary: bytes)
         }
@@ -188,6 +193,11 @@ extension NIOHTTPServer {
 
         public borrowing func send(_ text: String) async throws {
             try await self.sender.send(text)
+        }
+
+        /// Send validated UTF-8 bytes as text without constructing a String.
+        public borrowing func send(text bytes: some Collection<UInt8>) async throws {
+            try await self.sender.send(text: bytes)
         }
 
         public borrowing func send(_ bytes: some Collection<UInt8>) async throws {
