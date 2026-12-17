@@ -38,8 +38,6 @@ extension NIOHTTPServer {
             /// A spare buffer, swapped with the reader's on every read so that neither side allocates per read.
             var spare = UniqueArray<UInt8>()
 
-            /// Whether the peer has stopped sending.
-            var reachedEnd = false
         }
 
         private final class Ticket: Sendable {}
@@ -127,11 +125,12 @@ extension NIOHTTPServer {
         /// - Returns: What `body` returned or threw after an orderly close.
         /// - Throws: If the WebSocket itself failed: the transport refused a write, or the peer did not finish the
         ///   closing handshake in time. Throwing is what asks the transport to tear the exchange down.
+        @_lifetime(copy writer)
         func run<Result>(
             reader: consuming sending UpgradedReader,
             writer: consuming sending UpgradedWriter,
             _ body: (WebSocketInbound, WebSocketOutbound) async throws -> Result
-        ) async throws -> Swift.Result<Result, any Error> {
+        ) async throws -> UpgradeCompletion<Swift.Result<Result, any Error>> {
             try await writer.withConcurrentIO(
                 reader: reader,
                 read: self.runReader,
@@ -200,7 +199,8 @@ extension NIOHTTPServer {
             }
         }
 
-        private func runReader(_ reader: inout UpgradedReader) async throws {
+        private func runReader(_ input: consuming UpgradedReader) async throws {
+            var reader: UpgradedReader? = consume input
             var side = ReadSide(
                 decoder: WebSocketFrameDecoder(
                     maxPayloadSize: self.configuration.maxMessageSize,
@@ -383,7 +383,7 @@ extension NIOHTTPServer {
 
         private func readMessage(
             from side: inout ReadSide,
-            reader: inout UpgradedReader
+            reader: inout UpgradedReader?
         ) async throws -> WebSocketMessage? {
             while true {
                 let frame: WebSocketFrame?
@@ -394,9 +394,6 @@ extension NIOHTTPServer {
                 }
 
                 guard let frame else {
-                    guard !side.reachedEnd else {
-                        throw WebSocketError.abnormalClosure
-                    }
                     try await self.fill(&side, reader: &reader)
                     continue
                 }
@@ -450,30 +447,17 @@ extension NIOHTTPServer {
         }
 
         /// Reads more bytes from the peer into the decoder.
-        private func fill(_ side: inout ReadSide, reader: inout UpgradedReader) async throws {
-            var incoming = UniqueArray<UInt8>()
-            swap(&incoming, &side.spare)
-
-            // The closure only swaps buffers, so that it captures nothing but these two locals.
-            var reachedEnd = false
-            do {
-                try await reader.read { buffer, finalElement in
-                    reachedEnd = finalElement != nil
-                    swap(&buffer, &incoming)
-                }
-            } catch {
-                switch error {
-                case .first(let failure): throw failure
-                }
+        private func fill(_ side: inout ReadSide, reader: inout UpgradedReader?) async throws {
+            guard let current = reader.take() else { throw WebSocketError.abnormalClosure }
+            guard let next = try await current.read(into: &side.spare) else {
+                throw WebSocketError.abnormalClosure
             }
-
-            if !incoming.isEmpty, self.configuration.idleTimeout != nil {
+            reader = consume next
+            if !side.spare.isEmpty, self.configuration.idleTimeout != nil {
                 self.output.withLock { $0.lastActivity = .now }
             }
-            side.decoder.append(incoming.span)
-            incoming.removeAll()
-            swap(&incoming, &side.spare)
-            side.reachedEnd = reachedEnd
+            side.decoder.append(side.spare.span)
+            side.spare.removeAll()
         }
 
         /// Tells the peer what it did wrong, where the error is the peer's doing, and hands the error back to throw.

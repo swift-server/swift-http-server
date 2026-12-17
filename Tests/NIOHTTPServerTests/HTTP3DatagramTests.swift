@@ -304,14 +304,15 @@ struct HTTP3DatagramTests {
                         var unreliableOutput = await output.takeDatagramWriter()
                     else {
                         Issue.record("Missing datagram capability")
-                        return
+                        return try await output.finish()
                     }
                     if let _ = await input.takeDatagramReader() { Issue.record("Claimed the reader twice") }
                     if let _ = await output.takeDatagramWriter() { Issue.record("Claimed the writer twice") }
                     let data = try #require(await TestHelpers.readDatagram(&unreliableInput))
                     var bytes = UniqueArray<UInt8>(copying: data)
                     try await unreliableOutput.write(buffer: &bytes)
-                    try await input.read { _, end in #expect(end != nil) }
+                    if let _ = try await input.read(into: &bytes) { Issue.record("Expected EOF") }
+                    return try await output.finish()
                 }
             }
         ) { _, id, connection, stream in

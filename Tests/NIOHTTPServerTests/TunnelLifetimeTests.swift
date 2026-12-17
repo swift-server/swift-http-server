@@ -66,20 +66,15 @@ struct TunnelLifetimeTests {
                     var input = input
                     var final = UniqueArray<UInt8>()
                     final.append(42)
-                    try await output.finish(buffer: &final, finalElement: ())
+                    let finished = try await output.finish(buffer: &final)
+                    var bytes = UniqueArray<UInt8>()
                     var tail: [UInt8] = []
-                    var eof = false
-                    while !eof {
-                        try await input.read { bytes, end in
-                            for i in bytes.indices { tail.append(bytes[i]) }
-                            eof = end != nil
-                        }
+                    while let next = try await input.read(into: &bytes) {
+                        for i in bytes.indices { tail.append(bytes[i]) }
+                        input = next
                     }
-                    let error = try await #require(throws: EitherError<any Error, Never>.self) {
-                        try await input.read { _, _ in }
-                    }
-                    #expect(throws: RequestBodyReadError.readAfterRequestEnd) { try error.unwrap() }
                     sent.yield(tail)
+                    return finished
                 }
                 completion.yield(true)
             }
@@ -132,15 +127,17 @@ struct TunnelLifetimeTests {
                     teardownTimeout: .milliseconds(250)
                 ) { input, output in
                     if mode == .explicitMissingFIN {
-                        try await output.finishExchange(reader: input)
+                        let finished = try await output.finishExchange(reader: input)
                         Issue.record("Teardown returned successfully without a peer FIN")
+                        return finished
                     } else if mode == .cancelledRead {
                         // Only cancelling the task that is reading interrupts the read, so the reader moves to a
                         // child task. The deadline throwing is what cancels it, and what tears the tunnel down.
-                        try await output.withConcurrentIO(
+                        return try await output.withConcurrentIO(
                             reader: input,
                             read: { input in
-                                try await input.read { _, _ in }
+                                var buffer = UniqueArray<UInt8>()
+                                _ = try await input.read(into: &buffer)
                             },
                             write: { _ in }
                         ) { group in
@@ -149,6 +146,8 @@ struct TunnelLifetimeTests {
                                 throw TestError.intentional
                             }
                         }
+                    } else {
+                        return try await output.finish()
                     }
                 }
             }
@@ -205,20 +204,19 @@ extension TunnelLifetimeTests {
                     headerFields: [.upgrade: "test", .connection: "Upgrade"]
                 )
                 try await sender.switchProtocols(head, reader: reader) { input, output in
-                    var input = input
+                    var bytes = UniqueArray<UInt8>()
                     var final = UniqueArray<UInt8>()
                     final.append(42)
                     if !serverFirst {
-                        try await input.read { _, end in #expect(end != nil) }
-                        try await output.finish(buffer: &final, finalElement: ())
-                        return
+                        if let _ = try await input.read(into: &bytes) { Issue.record("Expected client EOF") }
+                        return try await output.finish(buffer: &final)
                     }
-                    try await output.finish(buffer: &final, finalElement: ())
-                    try await input.read { bytes, _ in
-                        var result: [UInt8] = []
-                        for i in bytes.indices { result.append(bytes[i]) }
-                        sent.yield(result)
-                    }
+                    let finished = try await output.finish(buffer: &final)
+                    _ = try await input.read(into: &bytes)
+                    var result: [UInt8] = []
+                    for i in bytes.indices { result.append(bytes[i]) }
+                    sent.yield(result)
+                    return finished
                 }
                 if !serverFirst {
                     try Task.checkCancellation()
@@ -281,11 +279,12 @@ extension TunnelLifetimeTests {
             server: server,
             serverHandler: HTTPServerClosureRequestHandler { _, _, reader, sender in
                 do {
-                    try await sender.switchProtocols(.init(status: .ok), reader: reader) { input, _ in
-                        var input = input
-                        try await input.read { _, end in
-                            if end != nil { Issue.record("Delivered CONNECT trailers as EOF") }
+                    try await sender.switchProtocols(.init(status: .ok), reader: reader) { input, output in
+                        var bytes = UniqueArray<UInt8>()
+                        if case nil = try await input.read(into: &bytes) {
+                            Issue.record("Delivered CONNECT trailers as EOF")
                         }
+                        return try await output.finish()
                     }
                     outcome.yield(true)
                 } catch {
@@ -332,7 +331,8 @@ extension TunnelLifetimeTests {
                     try await output.withConcurrentIO(
                         reader: input,
                         read: { input in
-                            try await input.read { _, _ in }
+                            var buffer = UniqueArray<UInt8>()
+                            _ = try await input.read(into: &buffer)
                         },
                         write: { _ in }
                     ) { group in
@@ -390,9 +390,10 @@ extension TunnelLifetimeTests {
                         status: .switchingProtocols,
                         headerFields: [.upgrade: "test", .connection: "Upgrade"]
                     )
-                    try await sender.switchProtocols(head, reader: reader) { input, _ in
-                        var input = input
-                        try await input.read { _, _ in }
+                    try await sender.switchProtocols(head, reader: reader) { input, output in
+                        var buffer = UniqueArray<UInt8>()
+                        _ = try await input.read(into: &buffer)
+                        return try await output.finish()
                     }
                 }
             ) { (address: NIOHTTPServer.SocketAddress) in
