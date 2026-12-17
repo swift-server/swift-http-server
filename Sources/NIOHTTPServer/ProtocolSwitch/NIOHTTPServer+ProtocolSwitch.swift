@@ -156,38 +156,35 @@ extension NIOHTTPServer {
             body: (inout Buffer, consuming FinalElement?) async throws(Failure) -> Return
         ) async throws(EitherError<ReadFailure, Failure>) -> Return {
             guard self.control.canRead, !self.failed else { throw .first(ChannelError.ioOnClosedChannel) }
+            guard !self.finished else { throw .first(RequestBodyReadError.readAfterRequestEnd) }
             self.buffer.removeAll()
 
-            var finalElement: Void? = nil
-            if self.finished {
+            var finalElement: Void?
+            let part: HTTPRequestPart?
+            do {
+                part = try await self.iterator.next(isolation: #isolation)
+            } catch {
+                self.failed = true
+                throw .first(error)
+            }
+            if part == nil, Task.isCancelled {
+                // A task that was already cancelled gets `nil` rather than an error.
+                self.failed = true
+                throw .first(CancellationError())
+            }
+
+            switch part {
+            case .body(let bytes):
+                self.buffer.reserveCapacity(bytes.readableBytes)
+                self.buffer.append(copying: bytes.readableBytesUInt8Span)
+
+            case .end, .none:
+                // The peer is done sending: the stream ended, or the connection went away.
+                self.finished = true
                 finalElement = ()
-            } else {
-                let part: HTTPRequestPart?
-                do {
-                    part = try await self.iterator.next(isolation: #isolation)
-                } catch {
-                    self.failed = true
-                    throw .first(error)
-                }
-                if part == nil, Task.isCancelled {
-                    // A task that was already cancelled gets `nil` rather than an error.
-                    self.failed = true
-                    throw .first(CancellationError())
-                }
 
-                switch part {
-                case .body(let bytes):
-                    self.buffer.reserveCapacity(bytes.readableBytes)
-                    self.buffer.append(copying: bytes.readableBytesUInt8Span)
-
-                case .end, .none:
-                    // The peer is done sending: the stream ended, or the connection went away.
-                    self.finished = true
-                    finalElement = ()
-
-                case .head:
-                    throw .first(ProtocolSwitchError.unexpectedRequestHead)
-                }
+            case .head:
+                throw .first(ProtocolSwitchError.unexpectedRequestHead)
             }
 
             do {

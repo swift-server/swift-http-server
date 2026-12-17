@@ -76,6 +76,10 @@ struct TunnelLifetimeTests {
                             eof = end != nil
                         }
                     }
+                    let error = try await #require(throws: EitherError<any Error, Never>.self) {
+                        try await input.read { _, _ in }
+                    }
+                    #expect(throws: RequestBodyReadError.readAfterRequestEnd) { try error.unwrap() }
                     sent.yield(tail)
                 }
                 completion.yield(true)
