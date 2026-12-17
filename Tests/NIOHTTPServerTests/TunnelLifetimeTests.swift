@@ -240,9 +240,10 @@ extension TunnelLifetimeTests {
     @Test(
         "HTTP/1.1 sends 100, drains the request, then half-closes the tunnel",
         .timeLimit(.minutes(1)),
-        arguments: [true, false]
+        arguments: [true, false],
+        [true, false]
     )
-    func http1HalfClose(serverFirst: Bool) async throws {
+    func http1HalfClose(serverFirst: Bool, handlerReadsBody: Bool) async throws {
         let (server, _) = try TestHelpers.makeServerAndClientConfiguration(
             for: .plaintextHTTP1_1,
             clientLogger: Logger(label: "client"),
@@ -253,6 +254,16 @@ extension TunnelLifetimeTests {
             server: server,
             serverHandler: HTTPServerClosureRequestHandler { _, _, reader, sender in
                 defer { sent.finish() }
+                var reader = reader
+                var sender = sender
+                if handlerReadsBody {
+                    // The switch must recover the iterator the reader released at the end of the request.
+                    try await sender.sendInformational(.init(status: .continue))
+                    var ended = false
+                    while !ended {
+                        try await reader.read { _, end in ended = end != nil }
+                    }
+                }
                 let head = HTTPResponse(
                     status: .switchingProtocols,
                     headerFields: [.upgrade: "test", .connection: "Upgrade"]
