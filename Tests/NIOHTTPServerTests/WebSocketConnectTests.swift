@@ -127,18 +127,20 @@ struct WebSocketConnectTests {
             #expect(response.headerFields[.contentLength] == nil)
             #expect(response.headerFields[.secWebSocketAccept] == nil)
 
-            // Keep the request direction open past the HTTP body deadline, then send masked "hi".
+            // Send masked "hi" and a Ping together after the HTTP body deadline. With the default
+            // read policy the handler sends the echo before its next read processes the Ping.
             try await Task.sleep(for: .milliseconds(450))
-            try await outbound.write(.body(ByteBuffer(bytes: [0x81, 0x82, 1, 2, 3, 4, 105, 107])))
+            let frames: [UInt8] = [0x81, 0x82, 1, 2, 3, 4, 105, 107, 0x89, 0x80, 1, 2, 3, 4]
+            try await outbound.write(.body(ByteBuffer(bytes: frames)))
             var echo: [UInt8] = []
-            while echo.count < 4 {
+            while echo.count < 6 {
                 guard case .body(let bytes) = try await responses.next() else {
                     Issue.record("Expected echo before stream end")
                     return
                 }
                 echo.append(contentsOf: bytes.readableBytesView)
             }
-            try #require(echo == [0x81, 2, 104, 105])
+            try #require(echo == [0x81, 2, 104, 105, 0x8a, 0])
 
             // Send a masked Close(1000) but keep our direction open until the server sends END_STREAM or FIN.
             try await outbound.write(.body(ByteBuffer(bytes: [0x88, 0x82, 1, 2, 3, 4, 2, 234])))

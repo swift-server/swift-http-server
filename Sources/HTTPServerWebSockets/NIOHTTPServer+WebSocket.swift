@@ -22,10 +22,9 @@ extension NIOHTTPServer {
     /// Iteration ends when the peer closes the WebSocket, and throws if the peer breaks the protocol or goes away
     /// without closing. Only one iterator can consume them.
     ///
-    /// Up to eight messages are read ahead. A route that falls further behind than that holds the peer back: nothing
-    /// more is read until it takes a message. Control frames are read in order with messages, so a route that stops
-    /// taking messages also stops answering Pings and stops noticing the peer's Close.
-    /// With read-ahead disabled, each call to next() requests exactly one message.
+    /// By default, each call to `next()` requests one message. Keep iterating after each reply so the reader
+    /// can process Ping and Close. Starting a local Close also releases a reader waiting for demand.
+    /// Enable ``NIOHTTPServer/WebSocketConfiguration/readAhead`` to process frames between reads.
     public struct WebSocketInbound: AsyncSequence, Sendable {
         public typealias Element = WebSocketMessage
 

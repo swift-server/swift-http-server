@@ -38,7 +38,9 @@ struct WebSocketLifetimeTests {
         let (hold, release) = AsyncStream.makeStream(of: Void.self)
         let (counts, received) = AsyncStream.makeStream(of: Int.self)
 
-        try await Self.withWebSocket(configuration: .init()) { _, inbound, _ in
+        var configuration = NIOHTTPServer.WebSocketConfiguration()
+        configuration.readAhead = true
+        try await Self.withWebSocket(configuration: configuration) { _, inbound, _ in
             // The route is busy with something else while the peer sends far more than the WebSocket buffers.
             for await _ in hold { break }
             var count = 0
@@ -102,16 +104,24 @@ struct WebSocketLifetimeTests {
     }
 
     @available(anyAppleOS 27.0, *)
-    @Test("Closing releases a reader that was waiting for the route", .timeLimit(.minutes(1)))
-    func closeWithBacklog() async throws {
+    @Test(
+        "Closing releases a reader waiting for demand or inbox space",
+        .timeLimit(.minutes(1)),
+        arguments: [false, true]
+    )
+    func closeWithBacklog(readAhead: Bool) async throws {
         let messageCount = 256
         let (hold, release) = AsyncStream.makeStream(of: Void.self)
-        try await Self.withWebSocket(configuration: .init(closeTimeout: .seconds(10))) { _, _, outbound in
+        let (finished, finish) = AsyncStream.makeStream(of: Void.self)
+        var configuration = NIOHTTPServer.WebSocketConfiguration(closeTimeout: .seconds(10))
+        configuration.readAhead = readAhead
+        try await Self.withWebSocket(configuration: configuration) { _, _, outbound in
             // The route never reads. It closes once the peer's backlog has stopped the reader.
             for await _ in hold { break }
             try await outbound.close()
         } onExit: { error in
             if let error { Issue.record("The WebSocket did not close cleanly: \(error)") }
+            finish.finish()
         } body: { channel, inbound, outbound in
             let written = NIOLockedValueBox(0)
             try await withThrowingTaskGroup(of: Void.self) { group in
@@ -152,6 +162,8 @@ struct WebSocketLifetimeTests {
                 #expect(start.duration(to: .now) < .seconds(5), "The closing handshake waited for the timeout")
                 try await group.waitForAll()
             }
+            // Keep the client connection alive until the server has observed our END_STREAM.
+            for await _ in finished {}
         }
     }
 

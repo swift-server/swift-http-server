@@ -22,7 +22,7 @@ import Synchronization
 extension NIOHTTPServer {
     /// One task owns each direction, and the route runs alongside both.
     ///
-    /// The reader keeps up to eight messages for the route. Past that it stops reading, so a route that falls behind
+    /// With read-ahead enabled the reader keeps up to eight messages. Past that it stops reading, so a slow route
     /// holds the peer back through the transport's flow control. The cost is that a Ping or Close sent behind those
     /// messages is not seen until the route catches up.
     ///
@@ -73,7 +73,7 @@ extension NIOHTTPServer {
         /// Yields once, when the first Close frame is queued, which is when the close timeout starts.
         private let closeDeadline = AsyncStream<ContinuousClock.Instant>.makeStream()
 
-        /// With read-ahead off, the route asks for each message. Without this the reader runs ahead of the route.
+        /// By default the route asks for each message. Enabling read-ahead removes this demand gate.
         private let demand: (stream: AsyncStream<Void>, continuation: AsyncStream<Void>.Continuation)?
         private let inbox = WebSocketInbox(capacity: 8)
         private let claimed = Mutex(false)

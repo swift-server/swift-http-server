@@ -85,10 +85,16 @@ extension NIOHTTPServer {
         /// Allow at least 127 bytes for a full Pong frame. Close has its own reserved space.
         public var maxOutboundBufferSize: Int
 
-        /// Read and process frames while the application is busy. Defaults to true.
-        /// Set to false for sequential request/reply protocols. Ping and Close then also
-        /// wait for the next read, unless the server has started closing.
-        public var readAhead = true
+        /// Process incoming frames while the application is busy. Defaults to `false`.
+        ///
+        /// By default each call to `next()` requests one message. Await the reply before requesting the
+        /// next message to preserve request/reply order. Between reads, Ping and Close wait until the
+        /// application requests another message or starts closing.
+        ///
+        /// Set to `true` for a send-only handler or to process control frames while working on a message.
+        /// The reader can queue up to eight messages before it pauses. A peer Close or protocol error
+        /// can then prevent the application from sending a reply to an earlier message.
+        public var readAhead = false
 
         /// Enables permessage-deflate negotiation when a codec is supplied.
         public var perMessageDeflate: WebSocketPerMessageDeflate?
