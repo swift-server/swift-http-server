@@ -358,7 +358,11 @@ extension TunnelLifetimeTests {
             serverLogger: Logger(label: "server")
         )
         let (stopped, stop) = AsyncStream.makeStream(of: Void.self)
-        enum Stage: Sendable { case finished, readToEOF }
+        enum Stage: Sendable, Equatable {
+            case finished
+            case received(UInt8)
+            case readToEOF
+        }
         let (events, event) = AsyncStream.makeStream(of: Stage.self)
         try await TestHelpers.withClientServerConnection(
             clientConfiguration: client,
@@ -385,12 +389,10 @@ extension TunnelLifetimeTests {
                     event.yield(.finished)
                     var bytes = UniqueArray<UInt8>()
                     var reader = input
-                    var values: [UInt8] = []
                     while let next = try await reader.read(into: &bytes) {
-                        for i in bytes.indices { values.append(bytes[i]) }
+                        for i in bytes.indices { event.yield(.received(bytes[i])) }
                         reader = next
                     }
-                    #expect(values == [42])
                     return completion
                 }
                 event.yield(.readToEOF)
@@ -415,6 +417,10 @@ extension TunnelLifetimeTests {
                 let finished = await results.next()
                 try #require(finished == .finished)
                 try await outbound.write(.body(ByteBuffer(bytes: [42])))
+                // Prove input is still live before ending it. With a reset in the other direction,
+                // SwiftNetwork can report ECONNRESET before delivering data sent together with FIN.
+                let received = await results.next()
+                try #require(received == .received(42))
                 try await outbound.write(.end(nil))
                 let outcome = await results.next()
                 #expect(outcome == .readToEOF)
