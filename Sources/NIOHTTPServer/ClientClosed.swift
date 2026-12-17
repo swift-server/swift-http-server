@@ -24,17 +24,19 @@ final class ClientClosedMonitor: ChannelDuplexHandler, RemovableChannelHandler {
     typealias OutboundIn = HTTPResponsePart
     typealias OutboundOut = HTTPResponsePart
 
-    private let isStream: Bool
+    private let rejectTrailers: ((ChannelHandlerContext) -> Void)?
+    private var isStream: Bool { self.rejectTrailers != nil }
     private var connect = false
     private var accepted = false
     private var sentEnd = false
     private var receivedEnd = false
     private var closingUpgrade = false
+    var onInvalidTrailers: (() -> Void)?
 
     private let clientClosed: AsyncStream<Void>.Continuation
 
-    init(clientClosed: AsyncStream<Void>.Continuation, isStream: Bool = false) {
-        self.isStream = isStream
+    init(clientClosed: AsyncStream<Void>.Continuation, rejectTrailers: ((ChannelHandlerContext) -> Void)? = nil) {
+        self.rejectTrailers = rejectTrailers
         self.clientClosed = clientClosed
     }
 
@@ -42,6 +44,13 @@ final class ClientClosedMonitor: ChannelDuplexHandler, RemovableChannelHandler {
         if self.isStream {
             switch self.unwrapInboundIn(data) {
             case .head(let request): self.connect = request.method == .connect
+            case .end(.some) where self.accepted:
+                // The codecs distinguish a trailing HEADERS block (even an empty one) from DATA with
+                // END_STREAM or a QUIC FIN. Enforce this even if the application has stopped reading.
+                self.onInvalidTrailers?()
+                self.rejectTrailers?(context)
+                context.fireErrorCaught(ProtocolSwitchError.unexpectedTrailers)
+                return
             case .end: self.receivedEnd = true
             case .body: break
             }

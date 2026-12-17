@@ -27,6 +27,7 @@ public struct ProtocolSwitchError: Error, Hashable, Sendable, CustomStringConver
         case invalidHandshake
         case requestStreamUnavailable
         case unexpectedRequestHead
+        case unexpectedTrailers
     }
 
     private let kind: Kind
@@ -49,6 +50,9 @@ public struct ProtocolSwitchError: Error, Hashable, Sendable, CustomStringConver
     /// A request head arrived on a stream that had already switched protocols.
     public static let unexpectedRequestHead = Self(kind: .unexpectedRequestHead)
 
+    /// An accepted CONNECT stream received a trailing HEADERS frame.
+    public static let unexpectedTrailers = Self(kind: .unexpectedTrailers)
+
     public var description: String {
         switch self.kind {
         case .requestDidNotAskToSwitch: "The request did not ask to switch protocols"
@@ -57,6 +61,7 @@ public struct ProtocolSwitchError: Error, Hashable, Sendable, CustomStringConver
         case .invalidResponseStatus: "The response status does not accept a protocol switch"
         case .requestStreamUnavailable: "The request stream is no longer available"
         case .unexpectedRequestHead: "Received a request head after switching protocols"
+        case .unexpectedTrailers: "Received trailers on an accepted CONNECT stream"
         }
     }
 }
@@ -179,6 +184,11 @@ extension NIOHTTPServer {
                 self.buffer.append(copying: bytes.readableBytesUInt8Span)
 
             case .end, .none:
+                // Transport shutdown may end the iterator before it can deliver the framing error.
+                if self.control.receivedTrailers {
+                    self.failed = true
+                    throw .first(ProtocolSwitchError.unexpectedTrailers)
+                }
                 // The peer is done sending: the stream ended, or the connection went away.
                 self.finished = true
                 finalElement = ()
@@ -365,11 +375,19 @@ extension NIOHTTPServer.ResponseSender {
             iterator = relinquished
         }
 
+        let control = NIOHTTPServer.TunnelControl(context: context, teardownTimeout: teardownTimeout)
+        if case .connectStream = context.kind {
+            // A stream may already be half closed locally when the last inbound frame arrives. Its
+            // closeFuture alone cannot distinguish malformed trailers from a clean transport finish.
+            try await context.channel.eventLoop.submit { [weak control] in
+                let monitor = try context.channel.pipeline.syncOperations.handler(type: ClientClosedMonitor.self)
+                monitor.onInvalidTrailers = { [weak control] in control?.receivedInvalidTrailers() }
+            }.get()
+        }
         // Over HTTP/1.1 this write is what makes `HTTP1ProtocolSwitchHandler` swap the pipeline over. Everything
         // written after it is ordered behind it, so it is bytes of the new protocol by the time it gets there.
         try await self.writer.write(.head(response))
 
-        let control = NIOHTTPServer.TunnelControl(context: context, teardownTimeout: teardownTimeout)
         var transferred = Disconnected<NIOHTTPServer.Reader.Iterator?>(value: iterator)
         let writer = self.writer
         // Once accepted, only the tunnel can end this exchange. The HTTP error path must

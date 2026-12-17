@@ -255,6 +255,52 @@ struct WebSocketLifetimeTests {
     }
 
     @available(anyAppleOS 27.0, *)
+    @Test(
+        "CONNECT trailers are a stream error even after the WebSocket reader exits",
+        .timeLimit(.minutes(1)),
+        arguments: [true, false]
+    )
+    func connectTrailers(afterClose: Bool) async throws {
+        let (outcomes, outcome) = AsyncStream.makeStream(of: Bool.self)
+        try await Self.withWebSocket(configuration: .init()) { _, inbound, _ in
+            if !afterClose {
+                for try await _ in inbound {}
+            }
+        } onExit: { error in
+            outcome.yield(error == nil)
+        } body: { _, inbound, outbound in
+            var answered = false
+            var reset: NIOHTTP2.HTTP2ErrorCode?
+            var sentTrailers = false
+            read: for try await payload in inbound {
+                switch payload {
+                case .headers where !afterClose:
+                    try await outbound.write(.headers(.init(headers: ["x-test": "end"], endStream: true)))
+                    sentTrailers = true
+                case .data(let data) where afterClose:
+                    if !answered {
+                        try await outbound.write(Self.clientFrame(opcode: 8, [3, 232]))
+                        answered = true
+                    }
+                    if data.endStream {
+                        try await outbound.write(.headers(.init(headers: ["x-test": "end"], endStream: true)))
+                        sentTrailers = true
+                    }
+                case .rstStream(let code):
+                    reset = code
+                    break read
+                default: break
+                }
+            }
+            #expect(sentTrailers)
+            // Once both ends have closed, the client can no longer observe a reset on that stream.
+            if !afterClose { #expect(reset == .protocolError) }
+            let success = await outcomes.first(where: { _ in true })
+            #expect(success == false)
+        }
+    }
+
+    @available(anyAppleOS 27.0, *)
     @Test("A peer that answers Close but never ends its stream is reset", .timeLimit(.minutes(1)))
     func answeredCloseWithoutEndOfStream() async throws {
         try await Self.withWebSocket(configuration: .init(closeTimeout: .seconds(1))) { _, _, _ in

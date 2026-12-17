@@ -30,6 +30,7 @@ extension NIOHTTPServer {
             var outputEnded = false
             var inScope = true
             var aborted = false
+            var invalidTrailers = false
             var deadline: NIODeadline?
             var timer: Scheduled<Void>?
         }
@@ -89,6 +90,14 @@ extension NIOHTTPServer {
             timer?.cancel()
         }
 
+        func receivedInvalidTrailers() {
+            self.state.withLock { $0.invalidTrailers = true }
+        }
+
+        var receivedTrailers: Bool {
+            self.state.withLock { $0.invalidTrailers }
+        }
+
         var canRead: Bool {
             self.state.withLock { $0.inScope && !$0.aborted }
         }
@@ -138,6 +147,7 @@ extension NIOHTTPServer {
                 // Let the stream finish in both directions, even if the route is still running.
                 try await channel.closeFuture.get()
                 self.release()
+                if self.receivedTrailers { throw ProtocolSwitchError.unexpectedTrailers }
                 if self.state.withLock({ $0.aborted }) { throw CancellationError() }
             } onCancel: {
                 self.abort(internalDeadline: true)

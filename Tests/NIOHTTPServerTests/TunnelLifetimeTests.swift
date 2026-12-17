@@ -270,6 +270,50 @@ extension TunnelLifetimeTests {
 
     #if HTTP3
     @available(anyAppleOS 27.0, *)
+    @Test("Trailing HEADERS on an established HTTP/3 CONNECT close the connection", .timeLimit(.minutes(1)))
+    func http3Trailers() async throws {
+        let (server, client) = try TestHelpers.makeServerAndClientConfiguration(
+            for: .http3,
+            clientLogger: Logger(label: "client"),
+            serverLogger: Logger(label: "server")
+        )
+        let (outcomes, outcome) = AsyncStream.makeStream(of: Bool.self)
+        try await TestHelpers.withClientServerConnection(
+            clientConfiguration: client,
+            server: server,
+            serverHandler: HTTPServerClosureRequestHandler { _, _, reader, sender in
+                do {
+                    try await sender.switchProtocols(.init(status: .ok), reader: reader) { input, _ in
+                        var input = input
+                        try await input.read { _, end in
+                            if end != nil { Issue.record("Delivered CONNECT trailers as EOF") }
+                        }
+                    }
+                    outcome.yield(true)
+                } catch {
+                    outcome.yield(false)
+                    throw error
+                }
+            }
+        ) { _, connection in
+            let stream = try await connection.makeRequestChannel(expectedHTTPVersion: .http3)
+            try await stream.executeThenClose { inbound, outbound in
+                try await outbound.write(
+                    .head(.init(method: .connect, scheme: nil, authority: "localhost:443", path: nil))
+                )
+                var response = inbound.makeAsyncIterator()
+                let head = try await response.next()
+                try #require(head == .head(.init(status: .ok)))
+                try await outbound.write(.end([.contentType: "text/plain"]))
+                let success = await outcomes.first(where: { _ in true })
+                #expect(success == false)
+                let parent = try #require(stream.channel.parent)
+                try await parent.closeFuture.get()
+            }
+        }
+    }
+
+    @available(anyAppleOS 27.0, *)
     @Test("Cancelling a blocked HTTP/3 read and throwing leaves the connection usable", .timeLimit(.minutes(1)))
     func interruptHTTP3() async throws {
         let (server, client) = try TestHelpers.makeServerAndClientConfiguration(

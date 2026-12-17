@@ -559,7 +559,16 @@ extension NIOHTTPServer {
         // stream is returned alongside the channel, for the request handling to race against.
         let (clientClosed, clientClosedContinuation) = AsyncStream<Void>.makeStream()
         try streamChannel.pipeline.syncOperations.addHandler(
-            ClientClosedMonitor(clientClosed: clientClosedContinuation, isStream: true)
+            ClientClosedMonitor(clientClosed: clientClosedContinuation) { context in
+                // RFC 9114 §4.4. A forbidden HEADERS frame requires H3_FRAME_UNEXPECTED.
+                context.channel.parent?.triggerUserOutboundEvent(
+                    QUICCloseConnectionEvent(
+                        code: QUICApplicationErrorCode(0x105)!,
+                        reasonPhrase: "Trailers on CONNECT"
+                    ),
+                    promise: nil
+                )
+            }
         )
 
         return (
