@@ -209,7 +209,10 @@ struct WebSocketConnectTests {
 
 extension WebSocketConnectTests {
     @available(anyAppleOS 27.0, *)
-    @Test("The outbound byte limit includes the frame header", .timeLimit(.minutes(1)))
+    @Test(
+        "One payload may exceed the pending budget and headers do not reduce the message limit",
+        .timeLimit(.minutes(1))
+    )
     func outboundBufferSize() async throws {
         var (server, client) = try TestHelpers.makeServerAndClientConfiguration(
             for: .http2,
@@ -229,13 +232,13 @@ extension WebSocketConnectTests {
                 try await sender.acceptWebSocketUpgrade(
                     handshake,
                     reader: reader,
-                    configuration: .init(maxOutboundBufferSize: 130)
+                    configuration: .init(maxOutboundMessageSize: 126, maxOutboundBufferSize: 127)
                 ) { inbound, outbound in
-                    // Both payloads require a four-byte header. Only 126 bytes fit.
-                    await #expect(throws: NIOHTTPServer.WebSocketError.bufferFull) {
+                    // The 126-byte message fits exactly. Its 130-byte frame exceeds the queue budget.
+                    await #expect(throws: NIOHTTPServer.WebSocketError.messageTooBig) {
                         try await outbound.send(String(repeating: "x", count: 127))
                     }
-                    await #expect(throws: NIOHTTPServer.WebSocketError.bufferFull) {
+                    await #expect(throws: NIOHTTPServer.WebSocketError.messageTooBig) {
                         try await outbound.send(repeatElement(UInt8(42), count: 127))
                     }
                     try await outbound.send(repeatElement(UInt8(42), count: 126))

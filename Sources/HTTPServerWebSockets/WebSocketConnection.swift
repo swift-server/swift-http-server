@@ -44,11 +44,13 @@ extension NIOHTTPServer {
         private struct Frame: Sendable {
             let id: Ticket
             let bytes: [UInt8]
+            let queuedBytes: Int
             let isClose: Bool
             let completion: CheckedContinuation<Void, any Error>
         }
         private struct Output {
             var pending: [Frame] = []
+            var writing = false
             var byteCount = 0
             var lastRead = ContinuousClock.now
             var writeDeadline: ContinuousClock.Instant?
@@ -264,8 +266,9 @@ extension NIOHTTPServer {
         private func takeFrame() -> Frame? {
             self.output.withLock { state in
                 guard !state.pending.isEmpty else { return nil }
+                state.writing = true
                 let frame = state.pending.removeFirst()
-                state.byteCount -= frame.bytes.count
+                state.byteCount -= frame.queuedBytes
                 return frame
             }
         }
@@ -284,11 +287,10 @@ extension NIOHTTPServer {
                             self.writeDeadlines?.continuation.yield(deadline)
                         }
                         try await writer.write(buffer: &buffer)
-                        if frame.isClose || self.writeDeadlines != nil {
-                            self.output.withLock { state in
-                                state.writeDeadline = nil
-                                if frame.isClose { state.closeWritten = true }
-                            }
+                        self.output.withLock { state in
+                            state.writing = false
+                            state.writeDeadline = nil
+                            if frame.isClose { state.closeWritten = true }
                         }
                         frame.completion.resume()
                     } catch is CancellationError where Task.isCancelled {
@@ -315,7 +317,7 @@ extension NIOHTTPServer {
             let frame = self.output.withLock { state -> Frame? in
                 guard let index = state.pending.firstIndex(where: { $0.id === id }) else { return nil }
                 let frame = state.pending.remove(at: index)
-                state.byteCount -= frame.bytes.count
+                state.byteCount -= frame.queuedBytes
                 return frame
             }
             frame?.completion.resume(throwing: CancellationError())
@@ -328,16 +330,27 @@ extension NIOHTTPServer {
                     let failure = self.output.withLock { state -> (any Error)? in
                         if Task.isCancelled { return CancellationError() }
                         guard !state.stopped, !state.closing || isPong else { return WebSocketError.closed }
-                        // Reserve capacity for the first Close even when all data slots are occupied.
+                        // The first frame owns the transport slot even before the writer task
+                        // wakes up. Only frames behind it consume the backlog budget.
+                        let occupiesSlot = !state.writing && state.pending.isEmpty
+                        let queuedBytes = isClose || occupiesSlot ? 0 : bytes.count
                         let available = self.configuration.maxOutboundBufferSize - state.byteCount
-                        guard isClose || (state.pending.count < 32 && bytes.count <= available)
+                        guard isClose || (state.pending.count < 32 && queuedBytes <= available)
                         else { return WebSocketError.bufferFull }
                         if isClose {
                             state.closing = true
                             self.closeDeadline.continuation.yield(.now + self.configuration.closeTimeout)
                         }
-                        state.pending.append(Frame(id: id, bytes: bytes, isClose: isClose, completion: completion))
-                        state.byteCount += bytes.count
+                        state.pending.append(
+                            Frame(
+                                id: id,
+                                bytes: bytes,
+                                queuedBytes: queuedBytes,
+                                isClose: isClose,
+                                completion: completion
+                            )
+                        )
+                        state.byteCount += queuedBytes
                         return nil
                     }
                     if let failure {
@@ -357,16 +370,12 @@ extension NIOHTTPServer {
         }
 
         private func sendData(_ opcode: WebSocketOpcode, payload: some Collection<UInt8>) async throws {
-            // Reject a frame that can never fit before allocating its encoded bytes.
-            let count = payload.count
-            let headerSize = WebSocketFrameEncoder.headerSize(for: count)
-            guard count <= self.configuration.maxOutboundBufferSize - headerSize else {
-                throw WebSocketError.bufferFull
+            guard payload.count <= self.configuration.maxOutboundMessageSize else {
+                throw WebSocketError.messageTooBig
             }
             if let serverWindow, let codec = self.configuration.perMessageDeflate {
                 let encoded = try codec.compress(Array(payload), serverWindow)
-                let header = WebSocketFrameEncoder.headerSize(for: encoded.count)
-                if encoded.count <= self.configuration.maxOutboundBufferSize - header {
+                if encoded.count <= self.configuration.maxOutboundMessageSize {
                     try await self.write(WebSocketFrameEncoder.frame(opcode, payload: encoded, compressed: true))
                     return
                 }
@@ -380,6 +389,7 @@ extension NIOHTTPServer {
         }
 
         func send(textBytes bytes: some Collection<UInt8>) async throws {
+            guard bytes.count <= self.configuration.maxOutboundMessageSize else { throw WebSocketError.messageTooBig }
             let payload = Array(bytes)
             do {
                 _ = try UTF8Span(validating: payload.span)

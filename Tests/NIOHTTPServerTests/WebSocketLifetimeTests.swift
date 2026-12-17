@@ -630,7 +630,8 @@ struct WebSocketLifetimeTests {
     @Test("The close timeout wakes a send that flow control is holding", .timeLimit(.minutes(1)))
     func closeTimeoutWakesBlockedSend() async throws {
         let (results, result) = AsyncStream.makeStream(of: (sent: Int, waited: Duration).self)
-        try await Self.withWebSocket(configuration: .init(closeTimeout: .milliseconds(200))) {
+        try await Self.withWebSocket(configuration: .init(maxOutboundBufferSize: 127, closeTimeout: .milliseconds(200)))
+        {
             channel,
             input,
             outbound in
@@ -642,8 +643,12 @@ struct WebSocketLifetimeTests {
             }
             try await input.run(
                 with: outbound,
-                receiving: { _, _ in
+                receiving: { _, sender in
                     _ = try await TestHelpers.waitUntilHeldBack(channel) { sent.withLockedValue { $0 } }
+                    // The writer is occupied, so the 130-byte frame now has to fit in the queue.
+                    await #expect(throws: NIOHTTPServer.WebSocketError.bufferFull) {
+                        try await sender.send([UInt8](repeating: 42, count: 126))
+                    }
                     closeTime.withLockedValue { $0 = .now }
                     // Returning starts Close even with a blocked send in the other child.
                 },

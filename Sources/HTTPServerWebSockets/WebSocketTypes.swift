@@ -103,7 +103,11 @@ extension NIOHTTPServer {
         /// queued, `closeTimeout` takes over from active deadlines.
         public var writeTimeout: Duration?
 
-        /// Maximum queued outbound bytes, including frame headers. Defaults to 4 MiB.
+        /// Maximum payload bytes for one uncompressed message. Defaults to 4 MiB.
+        /// An idle writer can send a message larger than the pending queue.
+        public var maxOutboundMessageSize: Int
+
+        /// Maximum pending encoded bytes behind the active frame, including headers. Defaults to 4 MiB.
         /// Allow at least 127 bytes for a full Pong frame. Close has its own reserved space.
         public var maxOutboundBufferSize: Int
 
@@ -117,7 +121,7 @@ extension NIOHTTPServer {
 
         /// Invalid local configuration is independent of the peer's opening handshake.
         public enum InvalidSetting: String, Error, Sendable, CustomStringConvertible {
-            case maxMessageSize, maxInboundBufferSize, maxOutboundBufferSize
+            case maxMessageSize, maxInboundBufferSize, maxOutboundMessageSize, maxOutboundBufferSize
             case readIdleTimeout, writeTimeout, pingInterval, pongTimeout, closeTimeout
 
             public var description: String { "Invalid WebSocket configuration for \(self.rawValue)" }
@@ -127,6 +131,7 @@ extension NIOHTTPServer {
         public func validate() throws(InvalidSetting) {
             guard self.maxMessageSize >= 0 else { throw .maxMessageSize }
             guard self.maxInboundBufferSize >= self.maxMessageSize else { throw .maxInboundBufferSize }
+            guard self.maxOutboundMessageSize >= 0 else { throw .maxOutboundMessageSize }
             guard self.maxOutboundBufferSize >= 127 else { throw .maxOutboundBufferSize }
             if let timeout = self.readIdleTimeout, timeout <= .zero { throw .readIdleTimeout }
             if let timeout = self.writeTimeout, timeout <= .zero { throw .writeTimeout }
@@ -137,11 +142,13 @@ extension NIOHTTPServer {
 
         public init(
             maxMessageSize: Int = 1 << 20,
+            maxOutboundMessageSize: Int = 4 << 20,
             maxOutboundBufferSize: Int = 4 << 20,
             closeTimeout: Duration = .seconds(5)
         ) {
             self.maxMessageSize = maxMessageSize
             self.maxInboundBufferSize = max(4 << 20, maxMessageSize)
+            self.maxOutboundMessageSize = maxOutboundMessageSize
             self.maxOutboundBufferSize = maxOutboundBufferSize
             self.closeTimeout = closeTimeout
         }
@@ -176,7 +183,7 @@ extension NIOHTTPServer {
         /// The peer sent a payload that does not match its type, such as text that is not UTF-8.
         public static let invalidPayloadData = Self(kind: .invalidPayloadData)
 
-        /// The peer sent a message larger than ``NIOHTTPServer/WebSocketConfiguration/maxMessageSize``.
+        /// A message exceeded the configured inbound or outbound payload limit.
         public static let messageTooBig = Self(kind: .messageTooBig)
 
         /// The Close code that tells the peer about this error, for the errors that are the peer's doing.
@@ -208,7 +215,7 @@ extension NIOHTTPServer {
             case .abnormalClosure: "The connection ended without a Close frame"
             case .protocolViolation: "The peer broke the WebSocket protocol"
             case .invalidPayloadData: "The peer sent a payload that does not match its type"
-            case .messageTooBig: "The peer sent a message that is too large"
+            case .messageTooBig: "WebSocket message exceeds the configured payload limit"
             }
         }
     }
