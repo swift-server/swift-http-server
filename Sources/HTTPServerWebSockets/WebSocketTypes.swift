@@ -81,11 +81,11 @@ extension NIOHTTPServer {
         /// The largest message accepted from the peer, in bytes. A larger one closes the WebSocket with `1009`.
         public var maxMessageSize: Int
 
-        /// Maximum decoded payload bytes prefetched with `readAhead`. Defaults to 4 MiB.
+        /// Maximum queued payload bytes. Defaults to the larger of 4 MiB and one maximum message.
         /// The reader reserves room for one maximum-size message before decoding the next one.
-        /// With read-ahead enabled this must be at least `maxMessageSize`. At most eight messages
+        /// This must be at least `maxMessageSize`. At most eight messages
         /// are queued. Transport buffers and messages already delivered to the application are separate.
-        public var maxInboundBufferSize = 4 << 20
+        public var maxInboundBufferSize: Int
 
         /// Abort after this long without a nonempty read or a completed frame write, including while
         /// the application is busy or the inbox is full. Unread network traffic does not reset the timer.
@@ -101,17 +101,6 @@ extension NIOHTTPServer {
         /// Allow at least 127 bytes for a full Pong frame. Close has its own reserved space.
         public var maxOutboundBufferSize: Int
 
-        /// Process incoming frames while the application is busy. Defaults to `false`.
-        ///
-        /// By default each call to `next()` requests one message. Await the reply before requesting the
-        /// next message to preserve request/reply order. Between reads, Ping and Close wait until the
-        /// application requests another message or starts closing.
-        ///
-        /// Set to `true` for a send-only handler or to process control frames while working on a message.
-        /// The reader can queue up to eight messages before it pauses. A peer Close or protocol error
-        /// can then prevent the application from sending a reply to an earlier message.
-        public var readAhead = false
-
         /// Enables permessage-deflate negotiation when a codec is supplied.
         public var perMessageDeflate: WebSocketPerMessageDeflate?
 
@@ -126,6 +115,7 @@ extension NIOHTTPServer {
             closeTimeout: Duration = .seconds(5)
         ) {
             self.maxMessageSize = maxMessageSize
+            self.maxInboundBufferSize = max(4 << 20, maxMessageSize)
             self.maxOutboundBufferSize = maxOutboundBufferSize
             self.closeTimeout = closeTimeout
         }

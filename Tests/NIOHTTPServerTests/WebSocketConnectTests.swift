@@ -93,6 +93,7 @@ struct WebSocketConnectTests {
     #endif
     func echo(_ version: NIOHTTPServer.HTTPVersion) async throws {
         let (hold, release) = AsyncStream.makeStream(of: Void.self)
+        let (canEcho, pongSeen) = AsyncStream<Void>.makeStream()
         var (server, client) = try TestHelpers.makeServerAndClientConfiguration(
             for: version,
             clientLogger: Logger(label: "WebSocketConnectTests.client"),
@@ -122,6 +123,7 @@ struct WebSocketConnectTests {
                 try await sender.acceptWebSocketUpgrade(handshake, reader: reader) { inbound, outbound in
                     var writer = outbound
                     let close = try await inbound.forEachBuffer { batch in
+                        for await _ in canEcho {}
                         try await writer.write(buffer: &batch)
                     }
                     #expect(close?.code == .normalClosure)
@@ -130,7 +132,10 @@ struct WebSocketConnectTests {
                 }
             }
         ) { _, inbound, outbound in
-            defer { release.finish() }
+            defer {
+                pongSeen.finish()
+                release.finish()
+            }
             var responses = inbound.makeAsyncIterator()
             var request = HTTPRequest(method: .connect, scheme: "https", authority: "localhost", path: "/echo")
             request.extendedConnectProtocol = "websocket"
@@ -148,8 +153,7 @@ struct WebSocketConnectTests {
             #expect(response.headerFields[.contentLength] == nil)
             #expect(response.headerFields[.secWebSocketAccept] == nil)
 
-            // Send masked "hi" and a Ping together after the HTTP body deadline. With the default
-            // read policy the handler sends the echo before its next read processes the Ping.
+            // Hold the echo until the protocol has answered Ping independently of the route.
             try await Task.sleep(for: .milliseconds(450))
             let frames: [UInt8] = [0x81, 0x82, 1, 2, 3, 4, 105, 107, 0x89, 0x80, 1, 2, 3, 4]
             try await outbound.write(.body(ByteBuffer(bytes: frames)))
@@ -160,8 +164,9 @@ struct WebSocketConnectTests {
                     return
                 }
                 echo.append(contentsOf: bytes.readableBytesView)
+                if echo.count >= 2 { pongSeen.finish() }
             }
-            try #require(echo == [0x81, 2, 104, 105, 0x8a, 0])
+            try #require(echo == [0x8a, 0, 0x81, 2, 104, 105])
 
             // Send a masked Close(1000) but keep our direction open until the server sends END_STREAM or FIN.
             try await outbound.write(.body(ByteBuffer(bytes: [0x88, 0x82, 1, 2, 3, 4, 2, 234])))

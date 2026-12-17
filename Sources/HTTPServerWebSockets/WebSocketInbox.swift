@@ -26,6 +26,11 @@ extension NIOHTTPServer {
             var buffer: [WebSocketMessage] = []
             var byteCount = 0
 
+            // Asking for more input acknowledges the last delivered message. A terminal
+            // event can briefly wait for that acknowledgement, including queued messages.
+            var outstanding = false
+            var drained: AsyncStream<Void>.Continuation?
+
             /// Suspended after delivering a message, before decoding another one.
             var producer: CheckedContinuation<Void, Never>?
 
@@ -80,6 +85,7 @@ extension NIOHTTPServer {
                 await withCheckedContinuation { continuation in
                     let offered = self.state.withLock { state -> Offered in
                         if state.discarding || state.end != nil || Task.isCancelled { return .done }
+                        state.outstanding = true
                         if let taker = state.taker.take() { return .delivered(taker) }
                         state.buffer.append(message)
                         state.byteCount += self.size(message)
@@ -116,6 +122,8 @@ extension NIOHTTPServer {
                         }
                         if let end = state.end { return .end(end) }
                         if Task.isCancelled { return .cancelled }
+                        state.outstanding = false
+                        state.drained.take()?.finish()
                         state.taker = continuation
                         return .waiting
                     }
@@ -138,10 +146,30 @@ extension NIOHTTPServer {
             }
         }
 
+        /// No more frames will be decoded. Let a request/reply loop finish messages already
+        /// delivered or queued, but never wait indefinitely for a route that does not read.
+        func awaitReplies(for grace: Duration) async {
+            let signal = self.state.withLock { state -> AsyncStream<Void>? in
+                guard state.outstanding, !state.discarding else { return nil }
+                let (stream, continuation) = AsyncStream<Void>.makeStream()
+                state.drained = continuation
+                return stream
+            }
+            guard let signal else { return }
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask { for await _ in signal {} }
+                group.addTask { try? await Task.sleep(for: grace) }
+                await group.next()
+                group.cancelAll()
+            }
+            self.state.withLock { $0.drained = nil }
+        }
+
         /// Stops keeping messages, because this side has started closing. What is already buffered can still be taken.
         func stopAccepting() {
             let producer = self.state.withLock { state in
                 state.discarding = true
+                state.drained.take()?.finish()
                 return state.producer.take()
             }
             producer?.resume()

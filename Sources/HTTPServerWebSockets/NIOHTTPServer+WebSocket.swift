@@ -65,7 +65,7 @@ extension NIOHTTPServer {
         }
 
         /// Process messages in wire order until the peer closes. The traversal consumes this reader.
-        /// With read-ahead disabled the next message is requested only after the callback returns.
+        /// Await replies inside the callback. A terminal frame allows a short bounded wait for pending replies.
         @discardableResult
         public consuming func forEachMessage(
             _ body: (WebSocketMessage) async throws -> Void
@@ -280,7 +280,7 @@ extension NIOHTTPServer.ResponseSender {
             let offer = NIOHTTPServer.WebSocketUpgradeRequest(context.request, httpVersion: context.version),
             configuration.maxMessageSize >= 0, configuration.maxOutboundBufferSize >= 127,
             configuration.maxInboundBufferSize >= 0,
-            !configuration.readAhead || configuration.maxInboundBufferSize >= configuration.maxMessageSize,
+            configuration.maxInboundBufferSize >= configuration.maxMessageSize,
             configuration.idleTimeout.map({ $0 > .zero }) ?? true,
             configuration.writeTimeout.map({ $0 > .zero }) ?? true,
             configuration.closeTimeout > .zero

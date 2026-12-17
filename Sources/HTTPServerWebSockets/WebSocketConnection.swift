@@ -22,7 +22,7 @@ import Synchronization
 extension NIOHTTPServer {
     /// One task owns each direction, and the route runs alongside both.
     ///
-    /// With read-ahead enabled the reader keeps up to eight messages. Past that it stops reading, so a slow route
+    /// The reader keeps up to eight messages. Past that it stops reading, so a slow route
     /// holds the peer back through the transport's flow control. The cost is that a Ping or Close sent behind those
     /// messages is not seen until the route catches up.
     ///
@@ -68,8 +68,6 @@ extension NIOHTTPServer {
         /// Yields once, when the first Close frame is queued, which is when the close timeout starts.
         private let closeDeadline = AsyncStream<ContinuousClock.Instant>.makeStream()
 
-        /// By default the route asks for each message. Enabling read-ahead removes this demand gate.
-        private let demand: (stream: AsyncStream<Void>, continuation: AsyncStream<Void>.Continuation)?
         private let inbox: WebSocketInbox
         private let writeDeadlines:
             (
@@ -83,12 +81,11 @@ extension NIOHTTPServer {
         ) {
             self.configuration = configuration
             self.inbox = WebSocketInbox(
-                maxBytes: configuration.readAhead ? configuration.maxInboundBufferSize : configuration.maxMessageSize,
+                maxBytes: configuration.maxInboundBufferSize,
                 maxMessageSize: configuration.maxMessageSize
             )
             self.writeDeadlines =
                 configuration.writeTimeout == nil ? nil : AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
-            self.demand = configuration.readAhead ? nil : AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
             let window = configuration.perMessageDeflate == nil ? nil : deflateOffer.map { $0.serverWindow ?? 15 }
             self.serverWindow = window
         }
@@ -98,8 +95,7 @@ extension NIOHTTPServer {
         }
 
         func nextMessage() async throws -> WebSocketMessage? {
-            self.demand?.continuation.yield(())
-            return try await self.inbox.take()
+            try await self.inbox.take()
         }
 
         /// Runs the WebSocket until `body` is done with it and the closing handshake is over.
@@ -195,14 +191,7 @@ extension NIOHTTPServer {
                 )
             )
             do {
-                var demand = self.demand?.stream.makeAsyncIterator()
                 while true {
-                    // In ordered request/reply mode the next frame cannot overtake the previous reply.
-                    // Finishing the demand stream releases the reader to complete a local Close.
-                    if demand != nil {
-                        if await demand?.next() == nil { demand = nil }
-                        try Task.checkCancellation()
-                    }
                     guard let message = try await self.readMessage(from: &side, reader: &reader) else { break }
                     // Waits while the route is behind. A message offered once this side is closing is dropped.
                     await self.inbox.offer(message)
@@ -315,10 +304,8 @@ extension NIOHTTPServer {
                         completion.resume(throwing: failure)
                     } else {
                         // Nothing the peer sends after this side starts closing is kept, so a reader that was
-                        // waiting on the route, or on the route asking for a message, goes back to reading, which
-                        // is how it finds the peer's Close.
+                        // waiting on the route for room resumes to find the peer's Close.
                         if isClose {
-                            self.demand?.continuation.finish()
                             self.inbox.stopAccepting()
                         }
                         self.wakeWriter.continuation.yield(())
@@ -414,6 +401,7 @@ extension NIOHTTPServer {
                         self.wakeWriter.continuation.yield(())
                         return nil
                     }
+                    await self.inbox.awaitReplies(for: min(.milliseconds(250), self.configuration.closeTimeout))
                     // Answer with a Close frame of our own, unless ours is what the peer is answering.
                     try? await self.sendClose(
                         code: close.code == 1010 ? .normalClosure : close.code ?? .normalClosure,
@@ -449,7 +437,9 @@ extension NIOHTTPServer {
 
         /// Tells the peer what it did wrong, where the error is the peer's doing, and hands the error back to throw.
         private func rejecting(_ error: WebSocketError) async -> WebSocketError {
+            // Stop decoding immediately. Only previously accepted messages may finish.
             if let code = error.closeCode {
+                await self.inbox.awaitReplies(for: min(.milliseconds(250), self.configuration.closeTimeout))
                 try? await self.sendClose(code: code, reason: "")
             }
             return error

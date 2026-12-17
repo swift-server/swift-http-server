@@ -169,8 +169,7 @@ struct WebSocketLifetimeTests {
         let (hold, release) = AsyncStream.makeStream(of: Void.self)
         let (counts, received) = AsyncStream.makeStream(of: Int.self)
 
-        var configuration = NIOHTTPServer.WebSocketConfiguration()
-        configuration.readAhead = true
+        let configuration = NIOHTTPServer.WebSocketConfiguration()
         try await Self.withWebSocket(configuration: configuration) { _, inbound, _ in
             // The route is busy with something else while the peer sends far more than the WebSocket buffers.
             for await _ in hold { break }
@@ -240,16 +239,16 @@ struct WebSocketLifetimeTests {
 
     @available(anyAppleOS 27.0, *)
     @Test(
-        "Closing releases a reader waiting for demand or inbox space",
+        "Closing releases a reader waiting for inbox space",
         .timeLimit(.minutes(1)),
         arguments: [false, true]
     )
-    func closeWithBacklog(readAhead: Bool) async throws {
+    func closeWithBacklog(byteBound: Bool) async throws {
         let messageCount = 256
         let (hold, release) = AsyncStream.makeStream(of: Void.self)
         let (finished, finish) = AsyncStream.makeStream(of: Void.self)
         var configuration = NIOHTTPServer.WebSocketConfiguration(closeTimeout: .seconds(10))
-        configuration.readAhead = readAhead
+        if byteBound { configuration.maxInboundBufferSize = configuration.maxMessageSize }
         try await Self.withWebSocket(configuration: configuration) { _, _, outbound in
             // The route never reads. It closes once the peer's backlog has stopped the reader.
             for await _ in hold { break }
@@ -299,6 +298,30 @@ struct WebSocketLifetimeTests {
             }
             // Keep the client connection alive until the server has observed our END_STREAM.
             for await _ in finished {}
+        }
+    }
+
+    @available(anyAppleOS 27.0, *)
+    @Test("A send-only route answers Ping and Close with unread data", .timeLimit(.minutes(1)))
+    func unreadBeforeClose() async throws {
+        let (hold, release) = AsyncStream<Void>.makeStream()
+        try await Self.withWebSocket(configuration: .init()) { _, _, _ in
+            for await _ in hold {}
+        } onExit: { error in
+            #expect(error == nil)
+        } body: { _, inbound, outbound in
+            defer { release.finish() }
+            try await outbound.write(Self.clientFrame(opcode: 1, [65]))
+            try await outbound.write(Self.clientFrame(opcode: 9, [42]))
+            try await outbound.write(Self.clientFrame(opcode: 8, [3, 232]))
+            var frames = ServerFrames()
+            for try await payload in inbound {
+                guard case .data(let data) = payload else { continue }
+                frames.append(data)
+                if data.endStream { break }
+            }
+            #expect(frames.all() == [.init(opcode: 10, payload: [42]), .init(opcode: 8, payload: [3, 232])])
+            try await outbound.write(.data(.init(data: .byteBuffer(ByteBuffer()), endStream: true)))
         }
     }
 
@@ -499,7 +522,6 @@ struct WebSocketLifetimeTests {
         let (hold, release) = AsyncStream.makeStream(of: Void.self)
         let (outcomes, result) = AsyncStream.makeStream(of: Bool.self)
         var configuration = NIOHTTPServer.WebSocketConfiguration()
-        configuration.readAhead = true
         configuration.maxInboundBufferSize = 8 * configuration.maxMessageSize
         configuration.idleTimeout = .milliseconds(600)
         let size = configuration.maxMessageSize
