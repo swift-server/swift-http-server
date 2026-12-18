@@ -48,6 +48,11 @@ var traits: Set<Trait> = [
         description: "Enables support for reading and writing unreliable HTTP datagrams",
         enabledTraits: ["HTTP3"]
     ),
+    .trait(
+        name: "UnstableWebTransport",
+        description: "Enables support for WebTransport over HTTP/3",
+        enabledTraits: ["HTTP3", "UnstableHTTPDatagrams"]
+    ),
 ]
 
 let defaultTraits: Set<String> = ["Configuration"]
@@ -104,7 +109,7 @@ let package = Package(
         .package(url: "https://github.com/apple/swift-nio.git", from: "2.103.0"),
         .package(url: "https://github.com/apple/swift-nio-quic.git", .upToNextMinor(from: "0.8.0")),
         .package(url: "https://github.com/apple/swift-nio-quic-helpers.git", .upToNextMinor(from: "0.1.0")),
-        .package(url: "https://github.com/apple/swift-nio-http3.git", .upToNextMinor(from: "0.6.0")),
+        .package(url: "https://github.com/fpseverino/swift-nio-http3.git", branch: "webtransport-server"),
         .package(url: "https://github.com/apple/swift-nio-ssl.git", from: "2.37.0"),
         .package(url: "https://github.com/apple/swift-nio-extras.git", from: "1.35.1"),
         .package(url: "https://github.com/apple/swift-nio-http2.git", from: "1.44.0"),
@@ -148,6 +153,20 @@ let package = Package(
                 .product(name: "Instrumentation", package: "swift-distributed-tracing"),
                 .product(name: "Logging", package: "swift-log"),
                 "NIOHTTPServer",
+            ],
+            swiftSettings: extraSettings
+        ),
+        .executableTarget(
+            name: "WebTransportExample",
+            dependencies: [
+                .product(name: "Logging", package: "swift-log"),
+                .product(name: "NIOHTTP3", package: "swift-nio-http3", condition: .when(traits: ["HTTP3"])),
+                "NIOHTTPServer",
+            ],
+            resources: [
+                .copy("Certificates/http3.crt"),
+                .copy("Certificates/http3.key"),
+                .copy("Certificates/http3-cacert.pem"),
             ],
             swiftSettings: extraSettings
         ),
