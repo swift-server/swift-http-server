@@ -176,18 +176,13 @@ extension HTTPRequest {
 
     /// Whether the request has an `Upgrade` field and lists `upgrade` in `Connection`.
     var asksToSwitchProtocolsOverHTTP1: Bool {
-        guard self.headerFields[.upgrade] != nil, let connection = self.headerFields[.connection] else {
-            return false
-        }
-        return connection.utf8.split(separator: UInt8(ascii: ",")).contains { token in
-            String(decoding: token, as: UTF8.self).trimmingASCIIWhitespace().lowercased() == "upgrade"
-        }
+        self.headerFields[.upgrade] != nil && self.headerFields[.connection].containsToken("upgrade")
     }
 }
 
 extension String {
     /// The string without leading and trailing spaces and tabs, the only whitespace an HTTP field value may carry.
-    func trimmingASCIIWhitespace() -> Substring {
+    package func trimmingASCIIWhitespace() -> Substring {
         var view = self[...]
         while let first = view.first, first == " " || first == "\t" { view.removeFirst() }
         while let last = view.last, last == " " || last == "\t" { view.removeLast() }
@@ -197,8 +192,9 @@ extension String {
 
 extension String? {
     /// Whether this field value lists `token`, compared without regard to case.
-    func containsToken(_ token: String) -> Bool {
+    package func containsToken(_ token: String) -> Bool {
         guard let self else { return false }
+        let token = token.lowercased()
         return self.split(separator: ",").contains { String($0).trimmingASCIIWhitespace().lowercased() == token }
     }
 }

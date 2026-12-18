@@ -164,21 +164,3 @@ enum WebSocketAcceptKey {
         Data(Insecure.SHA1.hash(data: Data((key + Self.magic).utf8))).base64EncodedString()
     }
 }
-
-extension String {
-    /// The string without leading and trailing spaces and tabs, the only whitespace an HTTP field value may carry.
-    fileprivate func trimmingASCIIWhitespace() -> Substring {
-        var view = self[...]
-        while let first = view.first, first == " " || first == "\t" { view.removeFirst() }
-        while let last = view.last, last == " " || last == "\t" { view.removeLast() }
-        return view
-    }
-}
-
-extension String? {
-    /// Whether this field value lists `token`, compared without regard to case.
-    fileprivate func containsToken(_ token: String) -> Bool {
-        guard let self else { return false }
-        return self.split(separator: ",").contains { String($0).trimmingASCIIWhitespace().lowercased() == token }
-    }
-}

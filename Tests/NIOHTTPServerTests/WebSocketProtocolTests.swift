@@ -141,6 +141,16 @@ struct WebSocketProtocolTests {
         }
     }
 
+    @Test("Upgrade fields match whole tokens regardless of case and surrounding whitespace")
+    func upgradeTokens() {
+        let field: String? = "keep-alive,\tUpGrAdE \t"
+        #expect(field.containsToken("Upgrade"))
+        #expect(field.containsToken("KEEP-ALIVE"))
+        #expect(!field.containsToken("grade"))
+        let absent: String? = nil
+        #expect(!absent.containsToken("upgrade"))
+    }
+
     @available(anyAppleOS 27.0, *)
     @Test("The first frame coalesced with the request survives the upgrade exactly once")
     func coalescedBytes() async throws {
