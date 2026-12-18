@@ -173,6 +173,72 @@ struct WebSocketLifetimeTests {
     }
 
     @available(anyAppleOS 27.0, *)
+    @Test("A producer racing a peer Close ends normally", .timeLimit(.minutes(1)))
+    func producerAfterPeerClose() async throws {
+        let (hold, release) = AsyncStream<Void>.makeStream()
+        let (publish, trigger) = AsyncStream<Void>.makeStream()
+        let (finished, finish) = AsyncStream<Void>.makeStream()
+        try await Self.withWebSocket(configuration: .init()) { _, input, output in
+            try await input.run(
+                with: output,
+                receiving: { messages, _ in
+                    try await messages.forEachMessage { _ in
+                        // Keep the receiver busy until the producer ends the session.
+                        for await _ in hold {}
+                    }
+                },
+                sending: [
+                    { sender in
+                        for await _ in publish {}
+                        try await sender.send("update")
+                    }
+                ]
+            )
+        } onExit: { error in
+            #expect(error == nil)
+            finish.finish()
+        } body: { _, inbound, outbound in
+            defer {
+                trigger.finish()
+                release.finish()
+            }
+            try await outbound.write(Self.clientFrame(opcode: 1, [65]))
+            try await outbound.write(Self.clientFrame(opcode: 8, [3, 232]))
+            var frames = ServerFrames()
+            for try await payload in inbound {
+                if case .rstStream = payload { Issue.record("Unexpected reset") }
+                guard case .data(let data) = payload else { continue }
+                frames.append(data)
+                if data.endStream { break }
+            }
+            try #require(frames.all() == [.init(opcode: 8, payload: [3, 232])])
+            // The peer has seen a normal Close. A concurrent broadcast can still try to send.
+            trigger.finish()
+            try await outbound.write(.data(.init(data: .byteBuffer(ByteBuffer()), endStream: true)))
+            for await _ in finished {}
+        }
+    }
+
+    @available(anyAppleOS 27.0, *)
+    @Test("A producer throwing closed before a peer Close still fails the route", .timeLimit(.minutes(1)))
+    func producerErrorBeforeClose() async throws {
+        try await Self.withWebSocket(configuration: .init()) { _, input, output in
+            try await input.run(
+                with: output,
+                receiving: { messages, _ in
+                    try await messages.forEachMessage { _ in }
+                },
+                sending: [{ _ in throw NIOHTTPServer.WebSocketError.closed }]
+            )
+        } onExit: { error in
+            #expect(error as? NIOHTTPServer.WebSocketError == .closed)
+        } body: { _, inbound, outbound in
+            let frames = try await Self.answerClose(inbound, outbound)
+            #expect(frames == [.init(opcode: 8, payload: [3, 243])])  // Close 1011
+        }
+    }
+
+    @available(anyAppleOS 27.0, *)
     @Test("A stalled consumer applies count and byte backpressure", .timeLimit(.minutes(1)), arguments: [false, true])
     func stalledConsumer(largeMessages: Bool) async throws {
         let messageCount = largeMessages ? 8 : 256

@@ -126,6 +126,7 @@ extension NIOHTTPServer {
         /// Hand both directions to a group with exactly one reader and any number of producers.
         /// The first operation to finish or throw ends the session. Cancel and join the other
         /// operations before returning. Each send still waits for its own transport write.
+        /// A producer that encounters `WebSocketError.closed` after a valid peer Close finishes normally.
         public consuming func run(
             with output: consuming WebSocketOutbound,
             receiving: @escaping @Sendable (consuming WebSocketInbound, consuming WebSocketSender) async throws -> Void,
@@ -144,7 +145,12 @@ extension NIOHTTPServer {
                 for producer in sending {
                     group.addTask {
                         let scope = WebSocketScope()
-                        try await producer(WebSocketSender(connection: connection, scope: scope))
+                        do {
+                            try await producer(WebSocketSender(connection: connection, scope: scope))
+                        } catch let error as WebSocketError where error == .closed && connection.peerClose != nil {
+                            // The peer closed before the receiver could cancel this producer.
+                            return
+                        }
                     }
                 }
                 // A write already in flight may be blocked by transport flow control. Start
