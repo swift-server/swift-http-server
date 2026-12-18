@@ -26,14 +26,26 @@ import Foundation
 extension NIOHTTPServer {
     /// A request to open a WebSocket, in whichever form the HTTP version in use gives it.
     ///
-    /// A client asks for a WebSocket differently on each HTTP version: a `GET` carrying `Upgrade: websocket` over
-    /// HTTP/1.1 (RFC 6455), and an Extended CONNECT naming the `websocket` protocol over HTTP/2 (RFC 8441) and
-    /// HTTP/3 (RFC 9220). This type recognises all of them, and builds the response that accepts each one, so a
-    /// handler does not need to care which it was given.
+    /// HTTP/1.1 clients send a `GET` with `Upgrade: websocket` (RFC 6455). HTTP/2 (RFC 8441) and HTTP/3
+    /// (RFC 9220) use Extended CONNECT, which is disabled by default. For example, on a server configured
+    /// with TLS credentials in PEM files and the `HTTP3` trait enabled, opt in before starting the server.
+    ///
+    /// ```swift
+    /// var http3 = NIOHTTPServerConfiguration.HTTP3.defaults
+    /// http3.connectionSettings.enableConnectProtocol = true
+    /// configuration.supportedHTTPVersions = [
+    ///     .http1_1,
+    ///     .http2(config: .init(enableConnectProtocol: true)),
+    ///     .http3(config: http3),
+    /// ]
+    /// ```
+    ///
+    /// The same handler can then accept an upgrade and echo messages on all three versions.
     ///
     /// ```swift
     /// guard let upgrade = NIOHTTPServer.WebSocketUpgradeRequest(request, httpVersion: requestContext.httpVersion)
     /// else {
+    ///     var empty = UniqueArray<UInt8>()
     ///     return try await responseSender.sendAndFinish(HTTPResponse(status: .badRequest), buffer: &empty)
     /// }
     /// try await responseSender.acceptWebSocketUpgrade(upgrade, reader: reader) { inbound, outbound in

@@ -436,10 +436,12 @@ extension NIOHTTPServer.ResponseSender {
     /// Finishing only the writer leaves reads available. Calling
     /// `finishExchange(reader:)` starts orderly teardown early. Returning from the closure joins that teardown.
     ///
-    /// Throwing from the closure, or cancelling the task that called this, tears down the exchange: the connection
-    /// is closed over HTTP/1.1, and the stream is reset over HTTP/2 and HTTP/3. A read or write that is waiting on
-    /// the peer is interrupted by cancelling the task it runs in, which is why a protocol that needs a deadline
-    /// reads and writes from child tasks.
+    /// After a switch the HTTP request and keep-alive timeouts no longer bound the active protocol.
+    /// The teardown timeout only applies once teardown begins. A protocol that needs an active deadline
+    /// can use child tasks and cancel pending reads or writes when the deadline expires.
+    ///
+    /// Throwing from the closure or cancelling the calling task closes the HTTP/1.1 connection
+    /// or resets the HTTP/2 or HTTP/3 stream.
     ///
     /// - Parameters:
     ///   - response: The response that accepts the switch, including any fields the new protocol requires.

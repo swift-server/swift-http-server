@@ -272,6 +272,9 @@ extension NIOHTTPServer {
 extension NIOHTTPServer.ResponseSender {
     /// Accepts a WebSocket handshake, and runs `body` with the open WebSocket.
     ///
+    /// HTTP/2 and HTTP/3 require Extended CONNECT, which is disabled by default. Before starting the server,
+    /// set `enableConnectProtocol` on the HTTP/2 configuration or on the HTTP/3 connection settings.
+    ///
     /// Returning from `body` starts a normal Close if neither side has started closing. A thrown route error
     /// initiates Close with `1011`, and graceful shutdown initiates Close with `1001`. Once both Close frames
     /// have been exchanged, transport teardown begins even if `body` is still running. A missing Close reply
@@ -302,9 +305,12 @@ extension NIOHTTPServer.ResponseSender {
 
     /// Accepts a WebSocket handshake with a response the caller built, and runs `body` with the open WebSocket.
     ///
-    /// This is the form for a caller that needs a say in the handshake response, such as a framework whose middleware
-    /// adds fields to it. Start from ``NIOHTTPServer/WebSocketUpgradeRequest/response(subprotocol:additionalFields:)``,
-    /// which sets the fields the handshake itself requires.
+    /// For HTTP/2 or HTTP/3, enable Extended CONNECT before starting the server. The HTTP/2 configuration
+    /// and HTTP/3 connection settings both default to `enableConnectProtocol = false`.
+    ///
+    /// Use this form when middleware adds response fields. Build the initial response with
+    /// ``NIOHTTPServer/WebSocketUpgradeRequest/response(subprotocol:additionalFields:configuration:)``
+    /// to include the required handshake fields.
     ///
     /// - Parameters:
     ///   - response: The response that accepts the handshake.

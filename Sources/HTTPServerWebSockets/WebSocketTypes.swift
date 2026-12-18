@@ -77,6 +77,23 @@ extension NIOHTTPServer {
     }
 
     /// Limits and timings for one WebSocket.
+    ///
+    /// By default an open WebSocket has no read or write deadline and sends no automatic Pings.
+    /// A silent peer or a blocked write can keep the connection and handler alive indefinitely.
+    /// The closing timeout starts only when the first Close is queued.
+    ///
+    /// For example, to check for a responsive peer even on a quiet connection and bound stalled writes,
+    /// pass a configuration like this to `acceptWebSocketUpgrade`.
+    ///
+    /// ```swift
+    /// var configuration = NIOHTTPServer.WebSocketConfiguration()
+    /// configuration.pingInterval = .seconds(30)
+    /// configuration.pongTimeout = .seconds(10)
+    /// configuration.writeTimeout = .seconds(30)
+    /// ```
+    ///
+    /// Use `readIdleTimeout` to limit the gap between inbound reads. Allow for slow consumers when
+    /// choosing deadlines. A full inbox can delay both reads and Pong processing.
     public struct WebSocketConfiguration: Sendable {
         /// The largest message accepted from the peer, in bytes. A larger one closes the WebSocket with `1009`.
         public var maxMessageSize: Int
