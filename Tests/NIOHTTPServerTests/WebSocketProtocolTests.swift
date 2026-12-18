@@ -222,6 +222,25 @@ struct WebSocketProtocolTests {
     }
 
     @available(anyAppleOS 27.0, *)
+    @Test("Invalid text in a non-final fragment fails before the next Ping")
+    func invalidFragmentedText() async throws {
+        let cases: [[UInt8]] = [
+            [0x01, 0x82, 0, 0, 0, 0, 0xc3, 0x28],
+            [0x01, 0x83, 0, 0, 0, 0, 0xe2, 0x82, 0x41],
+            // Split a scalar across frames after an already validated ASCII prefix.
+            [0x01, 0x82, 0, 0, 0, 0, 65, 0xc3, 0x00, 0x81, 0, 0, 0, 0, 0x28],
+        ]
+        let ping: [UInt8] = [0x89, 0x82, 0, 0, 0, 0, 1, 2]
+        for fragments in cases {
+            try await Self.withWebSocket { peer in
+                try await peer.send(fragments + ping)
+                try await peer.expect([0x88, 2, 3, 239])  // Close 1007, without waiting for FIN.
+                try await peer.expectEOF()
+            }
+        }
+    }
+
+    @available(anyAppleOS 27.0, *)
     @Test("Default reads preserve replies before a Close or protocol error")
     func orderedEcho() async throws {
         let endings: [([UInt8], UInt16)] = [

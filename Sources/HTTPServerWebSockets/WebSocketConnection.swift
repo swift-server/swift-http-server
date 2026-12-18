@@ -579,7 +579,11 @@ extension NIOHTTPServer.WebSocketConnection.ReadSide {
                     _ = try UTF8Span(validating: bytes.span.extracting(validated...))
                     validated = bytes.count
                 } catch {
-                    guard error.kind == .truncatedScalar else { throw .invalidPayloadData }
+                    // A bad continuation byte also produces truncatedScalar, but lies outside
+                    // the reported range. Only a range reaching the end can be completed later.
+                    guard error.kind == .truncatedScalar, error.byteOffsets.upperBound == bytes.count - validated else {
+                        throw .invalidPayloadData
+                    }
                     validated += error.byteOffsets.lowerBound
                 }
             }
