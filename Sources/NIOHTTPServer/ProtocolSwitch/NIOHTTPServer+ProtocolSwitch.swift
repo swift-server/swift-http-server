@@ -37,12 +37,13 @@ public struct ProtocolSwitchError: Error, Hashable, Sendable, CustomStringConver
     /// over HTTP/2 or HTTP/3.
     public static let requestDidNotAskToSwitch = Self(kind: .requestDidNotAskToSwitch)
 
-    /// The response does not accept the switch: it must be `101 Switching Protocols` over HTTP/1.1, and a `2xx`
-    /// over HTTP/2 or HTTP/3.
+    /// More than 16 KiB of the HTTP/1.1 request body remained unread. Consume larger bodies before switching.
     public static let requestBodyTooLarge = Self(kind: .requestBodyTooLarge)
 
+    /// The handshake fields or protocol selection are invalid, or the teardown timeout is nonpositive.
     public static let invalidHandshake = Self(kind: .invalidHandshake)
 
+    /// The response status must be `101 Switching Protocols` over HTTP/1.1 or a `2xx` over HTTP/2 or HTTP/3.
     public static let invalidResponseStatus = Self(kind: .invalidResponseStatus)
 
     /// The request stream was no longer available to carry the new protocol.

@@ -161,9 +161,7 @@ final class HTTP1UpgradeVersionFilter: ChannelInboundHandler, RemovableChannelHa
 }
 
 extension HTTPRequest {
-    /// Whether this HTTP/1.1 request asks to switch to another protocol: an `Upgrade` field naming a protocol, and
-    /// `upgrade` listed in `Connection`.
-    // Compare the protocol name case-insensitively. Keep any version token exact.
+    /// Whether the request offered the selected protocol, ignoring case in the name but matching any version exactly.
     func offersUpgrade(_ selection: String) -> Bool {
         let parts = selection.trimmingASCIIWhitespace().split(separator: "/", omittingEmptySubsequences: false)
         guard (1...2).contains(parts.count), parts.allSatisfy({ HTTPField.Name(String($0)) != nil }) else {
@@ -176,6 +174,7 @@ extension HTTPRequest {
         } ?? false
     }
 
+    /// Whether the request has an `Upgrade` field and lists `upgrade` in `Connection`.
     var asksToSwitchProtocolsOverHTTP1: Bool {
         guard self.headerFields[.upgrade] != nil, let connection = self.headerFields[.connection] else {
             return false
