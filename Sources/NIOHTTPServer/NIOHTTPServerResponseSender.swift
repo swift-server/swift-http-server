@@ -32,7 +32,7 @@ extension NIOHTTPServer {
             self.exchangeState = exchangeState
         }
 
-        #if HTTP3 && UnstableHTTPDatagrams
+        #if UnstableHTTPDatagrams
         private var datagramStreamFuture: EventLoopFuture<HTTP3UnreliableDatagramStream>?
 
         /// Initializes a response sender that can also vend an unreliable datagram writer if the underlying transport
@@ -57,7 +57,7 @@ extension NIOHTTPServer {
             precondition(response.status.kind != .informational)
             try await self.writer.write(.head(response))
 
-            #if HTTP3 && UnstableHTTPDatagrams
+            #if UnstableHTTPDatagrams
             return Writer(
                 writer: self.writer,
                 exchangeState: self.exchangeState,
@@ -108,7 +108,7 @@ extension NIOHTTPServer.ResponseSender {
             self.exchangeState = exchangeState
         }
 
-        #if HTTP3 && UnstableHTTPDatagrams
+        #if UnstableHTTPDatagrams
         /// The unreliable datagram writer, present when the underlying transport supports unreliable datagrams.
         private var datagramStreamFuture: EventLoopFuture<HTTP3UnreliableDatagramStream>?
 
@@ -140,7 +140,7 @@ extension NIOHTTPServer.ResponseSender {
             self.exchangeState.recordEnd()
         }
 
-        #if HTTP3 && UnstableHTTPDatagrams
+        #if UnstableHTTPDatagrams
         /// Returns the unreliable datagram writer for this stream, if both the server and the client have advertised
         /// support for receiving datagrams.
         ///
@@ -162,7 +162,7 @@ extension NIOHTTPServer.ResponseSender {
                 return nil
             }
         }
-        #endif  // HTTP3 && UnstableHTTPDatagrams
+        #endif  // UnstableHTTPDatagrams
     }
 }
 

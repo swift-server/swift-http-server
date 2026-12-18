@@ -244,6 +244,12 @@ extension TestClientConnection {
 
         #if HTTP3
         case (.http3, .some(let trustRootsPEMPath)):
+            // HTTP/3 runs over QUIC/UDP and does not support Unix domain sockets, so it always
+            // connects to a host and port.
+            guard serverAddress.unixDomainSocketPath == nil else {
+                throw TestError.invalidClientConfiguration
+            }
+
             let client = try await DatagramBootstrap(group: .singletonMultiThreadedEventLoopGroup).makeTestHTTP3Client(
                 logger: configuration.logger,
                 trustRootsPath: trustRootsPEMPath,
@@ -256,7 +262,7 @@ extension TestClientConnection {
             do {
                 let (connectionChannel, h3Connection) = try await client.connect(
                     serverName: "127.0.0.1",
-                    remoteAddress: .init(ipAddress: serverAddress.host, port: serverAddress.port)
+                    remoteAddress: .init(serverAddress)
                 )
 
                 connection = TestClientConnection(
@@ -301,7 +307,7 @@ extension TestClientConnection {
         }
     }
 
-    #if HTTP3 && UnstableHTTPDatagrams
+    #if UnstableHTTPDatagrams
     /// Establishes a client connection to `serverAddress`, opens a request stream on it, and runs the `body` closure
     /// with the HTTP/3 connection channel (for reading/writing datagrams) and the request stream channel. The stream
     /// and the underlying connection are closed when `body` returns.
@@ -335,7 +341,7 @@ extension TestClientConnection {
             )
         }
     }
-    #endif  // HTTP3 && UnstableHTTPDatagrams
+    #endif  // UnstableHTTPDatagrams
 }
 
 extension NIOHTTP2Handler.AsyncStreamMultiplexer<Channel> {
@@ -372,7 +378,7 @@ extension NIOHTTP2Handler.AsyncStreamMultiplexer<Channel> {
     }
 }
 
-#if HTTP3 && UnstableHTTPDatagrams
+#if UnstableHTTPDatagrams
 @available(anyAppleOS 27.0, *)
 extension TestClientConnection.Configuration {
     /// Sets up ``additionalConnectionChannelInitializer`` to add a handler that observes the SETTINGS frame received
@@ -403,4 +409,4 @@ extension TestClientConnection.Configuration {
         }
     }
 }
-#endif  // HTTP3 && UnstableHTTPDatagrams
+#endif  // UnstableHTTPDatagrams

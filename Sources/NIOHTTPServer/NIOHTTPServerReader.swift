@@ -79,7 +79,7 @@ extension NIOHTTPServer {
             #endif
         }
 
-        #if HTTP3 && UnstableHTTPDatagrams
+        #if UnstableHTTPDatagrams
         /// The unreliable datagram reader, present when the underlying transport is capable of reading/writing
         /// unreliable datagrams.
         private var datagramStreamFuture: EventLoopFuture<HTTP3UnreliableDatagramStream>?
@@ -134,7 +134,9 @@ extension NIOHTTPServer {
             }
 
             let trailerFields: HTTPFields??
-            self.buffer.removeAll(keepingCapacity: true)
+
+            // `removeAll` preserves the buffer's capacity.
+            self.buffer.removeAll()
             switch requestPart {
             case .head:
                 fatalError()
@@ -216,7 +218,7 @@ extension NIOHTTPServer.Reader.State {
 @available(*, unavailable)
 extension NIOHTTPServer.Reader: Sendable {}
 
-#if HTTP3 && UnstableHTTPDatagrams
+#if UnstableHTTPDatagrams
 @available(anyAppleOS 27.0, *)
 extension NIOHTTPServer.Reader {
     /// Returns the unreliable datagram reader for this stream, if both the server and the client have advertised
@@ -242,7 +244,7 @@ extension NIOHTTPServer.Reader {
         }
     }
 }
-#endif  // HTTP3 && UnstableHTTPDatagrams
+#endif  // UnstableHTTPDatagrams
 
 #if UnstableWebTransport
 @available(anyAppleOS 27.0, *)

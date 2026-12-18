@@ -12,7 +12,7 @@
 //
 //===----------------------------------------------------------------------===//
 
-#if HTTP3 && UnstableHTTPDatagrams
+#if UnstableHTTPDatagrams
 
 import BasicContainers
 import Logging
@@ -482,4 +482,4 @@ struct HTTP3DatagramTests {
         }
     }
 }
-#endif  // HTTP3 && UnstableHTTPDatagrams
+#endif  // UnstableHTTPDatagrams

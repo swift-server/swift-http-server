@@ -233,7 +233,7 @@ struct NIOHTTPServerReaderTests {
         }
     }
 
-    #if HTTP3 && UnstableHTTPDatagrams
+    #if UnstableHTTPDatagrams
     @Test("takeDatagramReader vends no datagram reader when not available")
     @available(anyAppleOS 27.0, *)
     func takeDatagramReaderVendsNilWhenNotAvailable() async throws {
@@ -385,5 +385,5 @@ struct NIOHTTPServerReaderTests {
         #expect(try await TestHelpers.readDatagram(&datagramReader) == nil)
         #expect(try await TestHelpers.readDatagram(&datagramReader) == nil)
     }
-    #endif  // HTTP3 && UnstableHTTPDatagrams
+    #endif  // UnstableHTTPDatagrams
 }

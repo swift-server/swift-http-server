@@ -221,7 +221,7 @@ struct QUICDatagramSocketGroupTests {
 
         let (configuration, _) = try TestHelpers.makeTLSServerConfiguration(
             supportedHTTPVersions: [.http3(config: http3Configuration)],
-            concurrentListeners: bindTargetCount
+            bindTargets: TestHelpers.makeLoopbackBindTargets(count: bindTargetCount)
         )
         let server = NIOHTTPServer(logger: self.serverLogger, configuration: configuration)
 

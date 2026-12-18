@@ -57,6 +57,9 @@ extension NIOHTTPServer {
         var connection: HTTP3ServerConnection<HTTP3Stream>
 
         var streamCreator: NIOQUIC.QUICStreamCreator
+        /// The context built for the connection when its pipeline was set up, which the connection channel's
+        /// ``ConnectionEventsHandler`` keeps current.
+        var context: ConnectionContext
     }
 
     func serveHTTP3<Handler: NIOHTTPServerConnectionHandler>(
@@ -76,18 +79,13 @@ extension NIOHTTPServer {
         }
     }
 
-    /// Builds the per-connection ``Connection`` and ``ConnectionContext`` for a HTTP/3 connection channel and
-    /// dispatches the connection to the connection handler. Errors from the connection handler are logged.
+    /// Builds the per-connection ``Connection`` for a HTTP/3 connection and dispatches it, alongside its
+    /// ``ConnectionContext``, to the connection handler. Errors from the connection handler are logged.
     func dispatchHTTP3Connection<Handler: NIOHTTPServerConnectionHandler>(
         _ http3Connection: HTTP3Connection,
         handler: Handler
     ) async {
-        let context = ConnectionContext(
-            httpVersion: .http3,
-            remoteAddress: try? NIOHTTPServer.SocketAddress(http3Connection.channel.remoteAddress),
-            localAddress: try? NIOHTTPServer.SocketAddress(http3Connection.channel.localAddress),
-            validatedPeerCertificateChain: nil
-        )
+        let context = http3Connection.context
 
         let connection = Connection(
             server: self,
@@ -300,7 +298,6 @@ extension NIOHTTPServer {
         _ body: (any Channel, AsyncStream<HTTP3Connection>) async throws -> Void
     ) async throws {
         var bootstrap = DatagramBootstrap(group: eventLoop)
-            .channelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
 
         if socket.sharesPort {
             bootstrap = bootstrap.channelOption(ChannelOptions.socketOption(.so_reuseport), value: 1)
@@ -423,12 +420,26 @@ extension NIOHTTPServer {
         let quicHandler = QUICHandler(
             channel: channel,
             quicConfiguration: quicConfiguration,
+            connectionLimits: QUICConnectionLimits(self.configuration.connectionLimits?.quic),
             // TODO: mTLS is not yet supported by NIOQUIC so we don't specify a value for `asyncVerifier`.
             asyncVerifier: nil,
             authenticator: configuration.quicAuthenticator,
             logger: self.logger,
             inboundConnectionInitializer: { connectionChannel, streamCreator in
                 connectionChannel.eventLoop.makeCompletedFuture {
+                    let context = ConnectionContext(
+                        httpVersion: .http3,
+                        remoteAddress: try? NIOHTTPServer.SocketAddress(connectionChannel.remoteAddress),
+                        localAddress: try? NIOHTTPServer.SocketAddress(connectionChannel.localAddress),
+                        validatedPeerCertificateChain: nil
+                    )
+
+                    // First in the pipeline, so that it sees the events the QUIC stack fires into the connection channel
+                    // before any other handler can consume them.
+                    try connectionChannel.pipeline.syncOperations.addHandler(
+                        ConnectionEventsHandler(connectionContext: context)
+                    )
+
                     #if UnstableWebTransport
                     let connection = try self.setupWebTransportHTTP3Connection(
                         http3Configuration: configuration.http3Configuration,
@@ -447,7 +458,8 @@ extension NIOHTTPServer {
                         HTTP3Connection(
                             channel: connectionChannel,
                             connection: connection,
-                            streamCreator: streamCreator
+                            streamCreator: streamCreator,
+                            context: context
                         )
                     )
                 }

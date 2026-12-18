@@ -12,7 +12,7 @@
 //
 //===----------------------------------------------------------------------===//
 
-#if HTTP3 && UnstableHTTPDatagrams
+#if UnstableHTTPDatagrams
 
 import BasicContainers
 import HTTPAPIs
@@ -187,4 +187,4 @@ extension HTTPField.Name {
     }
 }
 
-#endif  // HTTP3 && UnstableHTTPDatagrams
+#endif  // UnstableHTTPDatagrams
