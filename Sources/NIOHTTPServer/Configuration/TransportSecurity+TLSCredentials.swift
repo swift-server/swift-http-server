@@ -89,6 +89,10 @@ extension NIOHTTPServerConfiguration.TransportSecurity {
 
         /// X.509 credentials provided via a `CertificateReloader` instance.
         ///
+        /// If the reloader conforms to `Service` (as `TimedCertificateReloader` does), the server runs it for the
+        /// lifetime of a `serve` call. Reloaders that do not conform to `Service` are responsible for their own
+        /// lifecycle.
+        ///
         /// - Parameter reloader: The reloader that supplies and refreshes the credentials.
         public static func reloading(_ reloader: any CertificateReloader) -> Self {
             Self(backing: .reloading(reloader))

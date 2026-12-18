@@ -204,6 +204,10 @@ public struct NIOHTTPServer: HTTPServer {
         defer { self.finishListeningAddressPromise() }
 
         try await withThrowingDiscardingTaskGroup { group in
+            // A configured certificate reloader is shared by all bind targets, so start it once for the lifetime of
+            // this `serve` call rather than once per listener.
+            self.addCertificateReloader(to: &group)
+
             let listenerConfiguration = self.configuration.makeListenerConfiguration()
 
             let (addressStream, addressContinuation) = AsyncThrowingStream.makeStream(of: NIOCore.SocketAddress.self)

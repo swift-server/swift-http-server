@@ -248,7 +248,8 @@ extension NIOHTTPServerConfiguration.TransportSecurity {
     /// - `certificateChainPEMPath` (string, required): Path to the certificate chain PEM file.
     /// - `privateKeyPEMPath` (string, required): Path to the private key PEM file.
     /// - `refreshInterval` (int, optional): The interval (in seconds) at which the certificate chain and private key
-    ///    will be reloaded. If omitted, credentials are loaded from the file only once at startup.
+    ///    will be reloaded. The server starts the reloader when it begins serving and stops it when serving ends. If
+    ///    omitted, credentials are loaded from the file only once at startup.
     ///
     /// ### Configuration keys for `credentialSource: "rawPublicKey"` (only supported over HTTP/3):
     /// - `publicKeyDERPath` (string, required): Path to the DER-encoded public key file.
@@ -339,14 +340,15 @@ extension NIOHTTPServerConfiguration.TransportSecurity.TLSCredentials {
             let refreshInterval = config.int(forKey: "refreshInterval")
 
             if let refreshInterval {
+                // Load the credentials eagerly so that the configuration contains a usable certificate and private
+                // key. The server starts the reloader when it begins serving and stops it when serving ends.
+                let reloader = try TimedCertificateReloader.makeReloaderValidatingSources(
+                    refreshInterval: .seconds(refreshInterval),
+                    certificateSource: .init(location: .file(path: certificateChainPEMPath), format: .pem),
+                    privateKeySource: .init(location: .file(path: privateKeyPEMPath), format: .pem)
+                )
                 self = .x509(
-                    .reloading(
-                        TimedCertificateReloader(
-                            refreshInterval: .seconds(refreshInterval),
-                            certificateSource: .init(location: .file(path: certificateChainPEMPath), format: .pem),
-                            privateKeySource: .init(location: .file(path: privateKeyPEMPath), format: .pem)
-                        )
-                    )
+                    .reloading(reloader)
                 )
             } else {
                 self = .x509(.pemFile(certificateChainPath: certificateChainPEMPath, privateKeyPath: privateKeyPEMPath))
