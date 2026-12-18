@@ -185,8 +185,9 @@ extension NIOHTTPServer {
     /// The caller (the dispatcher) owns the channel's `executeThenClose`,
     /// so this method only iterates inbound requests and writes responses;
     /// it never closes the channel itself. The loop terminates when the
-    /// peer closes the connection, the task is cancelled, or an error
-    /// occurs.
+    /// peer closes the connection, the connection is closed through its
+    /// ``NIOHTTPServer/Connection/lifecycle``, the task is cancelled, or an
+    /// error occurs.
     func handleHTTP1RequestLoop<Handler: HTTPServerRequestHandler>(
         channel: any Channel,
         inbound: NIOAsyncChannelInboundStream<HTTPRequestPart>,

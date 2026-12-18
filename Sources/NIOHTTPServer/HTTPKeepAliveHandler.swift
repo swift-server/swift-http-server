@@ -66,17 +66,22 @@ final class HTTPKeepAliveHandler: ChannelDuplexHandler {
         case previousError(any Error)
     }
 
-    /// `true` when the request `.end` has been received on the inbound side, or no
-    /// request is currently in flight. `false` between receiving a request `.head`
-    /// and its `.end`.
-    private var requestEndReceived: Bool = true
+    /// `true` between receiving a request `.head` and its `.end` — i.e. while the
+    /// client may still be streaming request body bytes. `false` otherwise: on a
+    /// fresh handler with no request yet, between requests, and after a request's
+    /// `.end` has arrived. The final-response decision hinges on this: writing a
+    /// final response head while a body is in flight risks HTTP/1.1 framing
+    /// desync on keep-alive, so those writes must be buffered until the flush
+    /// deadline (`channelReadComplete` / `flush`) and, if the body still hasn't
+    /// completed by then, sent with `Connection: close`.
+    private var requestBodyInFlight: Bool = false
 
     /// `true` if we've committed to closing the connection after this response's
     /// `.end` is written.
     ///
-    /// Set to `true` in either of the following scenarios:
+    /// Set to `true` in any of the following scenarios:
     /// - when the request head carries `Connection: close`, or;
-    /// - when the buffer is flushed while request `.end` has not yet arrived, or;
+    /// - when the buffer is flushed while a request body is still in flight, or;
     /// - when a request is aborted (so a still-buffered head picks up `Connection: close` on its way out).
     ///
     /// Cleared when a new request begins unless that request also asks to close.
@@ -120,7 +125,7 @@ final class HTTPKeepAliveHandler: ChannelDuplexHandler {
             context.write(self.wrapOutboundOut(.head(response)), promise: nil)
             context.write(self.wrapOutboundOut(.end(nil)), promise: nil)
 
-        case .buffering:
+        case .buffering(let head, let additional):
             // The head has not reached the wire yet, so it can still be amended with `Connection: close`.
             //
             // No response `.end` is synthesized: the handler abandoned this response, and for a chunked body `.end`
@@ -128,7 +133,7 @@ final class HTTPKeepAliveHandler: ChannelDuplexHandler {
             // out means the client sees an incomplete message, which is the signal we want. For a `Content-Length` body
             // `.end` writes no bytes at all, so omitting it changes nothing.
             self.closeAfterResponseEnd = true
-            self.flushBuffer(context: context)
+            self.flushBuffer(context: context, head: head, additional: additional)
 
         case .streaming:
             // The head is already on the wire and cannot be recalled. The response is abandoned, so the client observes
@@ -150,7 +155,7 @@ final class HTTPKeepAliveHandler: ChannelDuplexHandler {
         case .head(let request):
             // Begin a new request. (Any previous request's response must have
             // completed already since HTTPServerPipelineHandler enforces ordering.)
-            self.requestEndReceived = false
+            self.requestBodyInFlight = true
             // Honor a client `Connection: close` (RFC 9112 §9.6): this is the last
             // request on the connection, so close after the response ends.
             self.closeAfterResponseEnd = Self.connectionContainsCloseToken(request.headerFields)
@@ -158,7 +163,7 @@ final class HTTPKeepAliveHandler: ChannelDuplexHandler {
         case .body:
             break
         case .end:
-            self.requestEndReceived = true
+            self.requestBodyInFlight = false
         }
         context.fireChannelRead(data)
     }
@@ -169,8 +174,8 @@ final class HTTPKeepAliveHandler: ChannelDuplexHandler {
         // `Connection: close`. If request `.end` arrived during the cycle the head
         // is flushed unchanged; otherwise we amend the head and close after
         // response `.end`.
-        if case .buffering = self.finalResponseState {
-            self.flushBuffer(context: context)
+        if case let .buffering(head, additional) = self.finalResponseState {
+            self.flushBuffer(context: context, head: head, additional: additional)
         }
         context.fireChannelReadComplete()
     }
@@ -186,9 +191,9 @@ final class HTTPKeepAliveHandler: ChannelDuplexHandler {
                 context.write(data, promise: promise)
                 return
             }
-            if self.requestEndReceived {
-                // Request fully read; stream the response directly. If the client
-                // asked to close, amend the head so the peer sees `Connection: close`.
+            if !self.requestBodyInFlight {
+                // No request body in flight; stream the response directly. If the
+                // client asked to close, amend the head so the peer sees `Connection: close`.
                 self.finalResponseState = .streaming
                 if self.closeAfterResponseEnd, case .head(var response) = part {
                     response.headerFields[.connection] = "close"
@@ -233,25 +238,35 @@ final class HTTPKeepAliveHandler: ChannelDuplexHandler {
 
     func flush(context: ChannelHandlerContext) {
         // An upstream writer forced a flush. Same deadline as `channelReadComplete`:
-        // release any buffered parts, with `Connection: close` if request `.end`
-        // hasn't arrived.
-        if case .buffering = self.finalResponseState {
-            self.flushBuffer(context: context)
+        // release any buffered parts, with `Connection: close` if the request body
+        // is still in flight. `flushBuffer` flushes itself,
+        // so we only propagate the incoming flush when there's no buffer to
+        // release — otherwise we'd double-flush.
+        if case let .buffering(head, additional) = self.finalResponseState {
+            self.flushBuffer(context: context, head: head, additional: additional)
+        } else {
+            context.flush()
         }
-        context.flush()
     }
 
-    /// Releases buffered response parts to the pipeline. If request `.end` has not
-    /// yet arrived, or we have already committed to closing, amend the head with
-    /// `Connection: close` and arrange to close the connection once response `.end`
-    /// is written.
-    private func flushBuffer(context: ChannelHandlerContext) {
-        guard case .buffering(var head, let additional) = self.finalResponseState else { return }
+    /// Releases the given buffered response parts to the pipeline. If a request
+    /// body is still in flight, or if we have already committed to closing, amends
+    /// the head with `Connection: close` and arranges to close the connection once
+    /// response `.end` is written. Called
+    /// only by the two flush deadlines (`channelReadComplete` and `flush`) and by
+    /// `abortResponse`, each of which supplies the buffer contents extracted from
+    /// the `.buffering` state.
+    private func flushBuffer(
+        context: ChannelHandlerContext,
+        head: BufferedWrite,
+        additional: [BufferedWrite]
+    ) {
+        var head = head
 
         // Capture before the writes below: flushing response `.end` can
         // synchronously deliver the next pipelined request, which would
         // overwrite `closeAfterResponseEnd`.
-        let shouldClose = self.closeAfterResponseEnd || !self.requestEndReceived
+        let shouldClose = self.closeAfterResponseEnd || self.requestBodyInFlight
         if shouldClose {
             // Amend the head with `Connection: close` before flushing.
             if case .head(var response) = head.part {

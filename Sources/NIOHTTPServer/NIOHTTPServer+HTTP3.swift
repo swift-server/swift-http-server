@@ -85,7 +85,7 @@ extension NIOHTTPServer {
         let connection = Connection(
             server: self,
             context: context,
-            httpProtocol: .http3(connection: http3Connection.connection)
+            httpProtocol: .http3(connection: http3Connection.connection, connectionChannel: http3Connection.channel)
         )
 
         do {
@@ -400,17 +400,28 @@ extension NIOHTTPServer {
 
                     // First in the pipeline, so that it sees the events the QUIC stack fires into the connection channel
                     // before any other handler can consume them.
-                    try connectionChannel.pipeline.syncOperations.addHandler(
-                        ConnectionEventsHandler(connectionContext: context)
-                    )
+                    let eventsHandler = ConnectionEventsHandler(connectionContext: context)
+                    try connectionChannel.pipeline.syncOperations.addHandler(eventsHandler)
 
                     let connection = try self.setupHTTP3Connection(
                         http3Configuration: configuration.http3Configuration,
                         connectionChannel: connectionChannel,
                         streamCreator: streamCreator
                     )
-                    connectionsContinuation.yield(
-                        HTTP3Connection(channel: connectionChannel, connection: connection, context: context)
+
+                    // Don't hand the connection over yet: this initializer runs when the connection is created,
+                    // before its handshake completes. See `HTTP3ConnectionActivationHandler`. It goes right after the
+                    // events handler, which has to stay first.
+                    try connectionChannel.pipeline.syncOperations.addHandler(
+                        HTTP3ConnectionActivationHandler(
+                            connection: HTTP3Connection(
+                                channel: connectionChannel,
+                                connection: connection,
+                                context: context
+                            ),
+                            connectionsContinuation: connectionsContinuation
+                        ),
+                        position: .after(eventsHandler)
                     )
                 }
             },
@@ -595,6 +606,58 @@ struct HTTP3ListenerSocket: Sendable {
         self.index = index
         self.socketGroup = socketGroup
         self.sharesPort = sharesPort
+    }
+}
+
+/// Hands an HTTP/3 connection to the server once its QUIC connection channel is active.
+///
+/// QUIC runs the connection initializer as soon as a connection is created, which is before its handshake has
+/// completed. NIOHTTP3 only treats the connection as open once the channel becomes active, and until then it ignores a
+/// graceful shutdown request (`ChannelShouldQuiesceEvent`). Handing the connection to a connection handler any earlier
+/// would let it call ``NIOHTTPServer/Connection/Lifecycle/triggerGracefulShutdown()`` on a connection that silently
+/// drops the request. HTTP/1.1 and HTTP/2 connections are handed over only once established, so this brings HTTP/3 in line.
+///
+/// A connection that never becomes active (for example, because its handshake fails) is never handed over, so the
+/// connection handler is not invoked for it.
+@available(anyAppleOS 27.0, *)
+private final class HTTP3ConnectionActivationHandler: ChannelInboundHandler {
+    typealias InboundIn = NIOAny
+
+    private let connection: NIOHTTPServer.HTTP3Connection
+    private let connectionsContinuation: AsyncStream<NIOHTTPServer.HTTP3Connection>.Continuation
+    private var hasHandedOver = false
+
+    init(
+        connection: NIOHTTPServer.HTTP3Connection,
+        connectionsContinuation: AsyncStream<NIOHTTPServer.HTTP3Connection>.Continuation
+    ) {
+        self.connection = connection
+        self.connectionsContinuation = connectionsContinuation
+    }
+
+    func handlerAdded(context: ChannelHandlerContext) {
+        if context.channel.isActive {
+            self.handOver(eventLoop: context.eventLoop)
+        }
+    }
+
+    func channelActive(context: ChannelHandlerContext) {
+        self.handOver(eventLoop: context.eventLoop)
+        context.fireChannelActive()
+    }
+
+    private func handOver(eventLoop: any EventLoop) {
+        guard !self.hasHandedOver else { return }
+        self.hasHandedOver = true
+
+        let connection = self.connection
+        let connectionsContinuation = self.connectionsContinuation
+
+        // Hop to the next event loop task: NIOHTTP3 initializes its connection state while handling this same
+        // `channelActive`, and that must have finished before a connection handler can run.
+        eventLoop.execute {
+            connectionsContinuation.yield(connection)
+        }
     }
 }
 
