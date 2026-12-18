@@ -14,6 +14,7 @@
 
 #if HTTP3
 import HTTP3
+import HTTPTypes
 import Logging
 import NIOCore
 import NIOEmbedded
@@ -551,15 +552,20 @@ extension NIOHTTPServer {
             expectMultipleRequests: false
         )
 
-        // Opt into half-closure semantics for STOP_SENDING, so that frame half-closes our write
-        // side and arrives as a `QUICStopSendingEvent` instead of tearing the stream down.
-        try streamChannel.syncOptions?.setOption(.halfCloseOnStopSending, value: true)
-
         // Reports this stream going inactive, so an in-flight request handler can be cancelled. The paired
         // stream is returned alongside the channel, for the request handling to race against.
         let (clientClosed, clientClosedContinuation) = AsyncStream<Void>.makeStream()
         try streamChannel.pipeline.syncOperations.addHandler(
-            ClientClosedMonitor(clientClosed: clientClosedContinuation)
+            ClientClosedMonitor(clientClosed: clientClosedContinuation) { context in
+                // RFC 9114 §4.4. A forbidden HEADERS frame requires H3_FRAME_UNEXPECTED.
+                context.channel.parent?.triggerUserOutboundEvent(
+                    QUICCloseConnectionEvent(
+                        code: QUICApplicationErrorCode(HTTPTypes.HTTP3ErrorCode.frameUnexpected.rawValue)!,
+                        reasonPhrase: "Trailers on CONNECT"
+                    ),
+                    promise: nil
+                )
+            }
         )
 
         return (

@@ -300,7 +300,20 @@ extension NIOHTTPServer {
                         // the stream sees everything the connection would.
                         let (clientClosed, clientClosedContinuation) = AsyncStream<Void>.makeStream()
                         try http2StreamChannel.pipeline.syncOperations.addHandler(
-                            ClientClosedMonitor(clientClosed: clientClosedContinuation)
+                            ClientClosedMonitor(clientClosed: clientClosedContinuation) { context in
+                                // RFC 9113 §8.5. Reset only this stream, bypassing the HTTP message codec.
+                                do {
+                                    let codec = try context.pipeline.syncOperations.context(
+                                        handlerType: HTTP2FramePayloadToHTTPServerCodec.self
+                                    )
+                                    codec.writeAndFlush(
+                                        NIOAny(HTTP2Frame.FramePayload.rstStream(.protocolError)),
+                                        promise: nil
+                                    )
+                                } catch {
+                                    context.close(promise: nil)
+                                }
+                            }
                         )
 
                         return HTTPRequestChannelAndCancellationSignal(

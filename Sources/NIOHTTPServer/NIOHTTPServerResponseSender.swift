@@ -23,6 +23,10 @@ extension NIOHTTPServer {
         /// The response sender's access to the request-response exchange state.
         let exchangeState: NIOHTTPServer.ExchangeState.ResponseHandle
 
+        /// What ``switchProtocols(_:reader:teardownTimeout:_:)`` needs, set only when the request asked to switch protocols.
+        var protocolSwitch: ProtocolSwitchContext? = nil
+        var sentContinue = false
+
         // Initializes a new response sender.
         init(
             writer: NIOAsyncChannelOutboundWriter<HTTPResponsePart>,
@@ -33,7 +37,7 @@ extension NIOHTTPServer {
         }
 
         #if UnstableHTTPDatagrams
-        private var datagramStreamFuture: EventLoopFuture<HTTP3UnreliableDatagramStream>?
+        private(set) var datagramStreamFuture: EventLoopFuture<HTTP3UnreliableDatagramStream>?
 
         /// Initializes a response sender that can also vend an unreliable datagram writer if the underlying transport
         /// supports unreliable datagrams.
@@ -50,7 +54,10 @@ extension NIOHTTPServer {
 
         public mutating func sendInformational(_ response: HTTPResponse) async throws {
             precondition(response.status.kind == .informational)
+            // A 101 is not an interim response: it ends HTTP on the connection, so it has its own entry point.
+            guard response.status != .switchingProtocols else { throw ProtocolSwitchError.invalidResponseStatus }
             try await self.writer.write(.head(response))
+            if response.status == .continue { self.sentContinue = true }
         }
 
         public consuming func send(_ response: HTTPResponse) async throws -> sending Writer {

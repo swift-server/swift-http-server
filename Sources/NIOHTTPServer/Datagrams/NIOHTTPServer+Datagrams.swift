@@ -35,7 +35,10 @@ extension NIOHTTPServer {
         /// A reusable buffer handed to the body closure on each call to ``read(body:)``.
         private var buffer: UniqueArray<UInt8>
 
-        init(iterator: AsyncStream<ByteBuffer>.AsyncIterator) {
+        private let control: TunnelControl?
+
+        init(iterator: AsyncStream<ByteBuffer>.AsyncIterator, control: TunnelControl? = nil) {
+            self.control = control
             self.iterator = iterator
             self.buffer = UniqueArray<UInt8>()
         }
@@ -43,6 +46,7 @@ extension NIOHTTPServer {
         public mutating func read<Return: ~Copyable, Failure: Error>(
             body: (inout Buffer, consuming FinalElement?) async throws(Failure) -> Return
         ) async throws(EitherError<ReadFailure, Failure>) -> Return {
+            if self.control?.canRead == false { throw .first(ChannelError.ioOnClosedChannel) }
             let payload = await self.iterator.next(isolation: #isolation)
 
             // `removeAll` preserves the buffer's capacity.
@@ -74,13 +78,17 @@ extension NIOHTTPServer {
         /// The unreliable datagram stream to write to.
         private let unreliableStream: HTTP3UnreliableDatagramStream
 
-        init(unreliableStream: HTTP3UnreliableDatagramStream) {
+        private let control: TunnelControl?
+
+        init(unreliableStream: HTTP3UnreliableDatagramStream, control: TunnelControl? = nil) {
+            self.control = control
             self.unreliableStream = unreliableStream
         }
 
         public mutating func write<Buffer: RangeReplaceableContainer<WriteElement> & ~Copyable>(
             buffer: inout Buffer
         ) async throws where Buffer.Element: ~Copyable {
+            try self.control?.checkOpen()
             try await self.unreliableStream.write(ByteBuffer(draining: &buffer))
         }
 
@@ -88,6 +96,7 @@ extension NIOHTTPServer {
             buffer: inout Buffer,
             finalElement: consuming Void
         ) async throws where Buffer.Element: ~Copyable {
+            try self.control?.checkOpen()
             if !buffer.isEmpty {
                 try await self.unreliableStream.write(ByteBuffer(draining: &buffer))
             }
