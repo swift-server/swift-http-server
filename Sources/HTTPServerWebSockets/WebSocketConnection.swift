@@ -167,8 +167,8 @@ extension NIOHTTPServer {
                     let deadline = self.output.withLock({ $0.closing || $0.stopped ? nil : $0.lastRead + timeout })
                 else { return }
                 if deadline <= .now {
-                    self.inbox.discardOnTimeout()
-                    throw WebSocketError.abnormalClosure
+                    try self.failIfTimedOut { $0.lastRead + timeout <= .now }
+                    continue
                 }
                 do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
             }
@@ -209,10 +209,21 @@ extension NIOHTTPServer {
         ) async throws {
             for await deadline in deadlines {
                 do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
-                if self.output.withLock({ !$0.closing && !$0.stopped && current($0) == deadline }) {
-                    self.inbox.discardOnTimeout()
-                    throw WebSocketError.abnormalClosure
-                }
+                try self.failIfTimedOut { current($0) == deadline }
+            }
+        }
+
+        /// Reject new writes before waking the route. Otherwise its read can throw and the route's
+        /// error handler can queue a 1011 Close before the timeout cancels the writer.
+        private func failIfTimedOut(_ expired: (Output) -> Bool) throws {
+            let timedOut = self.output.withLock { state in
+                guard !state.closing, !state.stopped, expired(state) else { return false }
+                state.stopped = true
+                return true
+            }
+            if timedOut {
+                self.inbox.discardOnTimeout()
+                throw WebSocketError.abnormalClosure
             }
         }
 
@@ -265,7 +276,7 @@ extension NIOHTTPServer {
 
         private func takeFrame() -> Frame? {
             self.output.withLock { state in
-                guard !state.pending.isEmpty else { return nil }
+                guard !state.stopped, !state.pending.isEmpty else { return nil }
                 state.writing = true
                 let frame = state.pending.removeFirst()
                 state.byteCount -= frame.queuedBytes

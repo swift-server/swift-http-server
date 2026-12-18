@@ -265,6 +265,49 @@ struct WebSocketProtocolTests {
     }
 
     @available(anyAppleOS 27.0, *)
+    @Test("Only the Pong matching the current automatic Ping renews the heartbeat")
+    func heartbeat() async throws {
+        var configuration = NIOHTTPServer.WebSocketConfiguration()
+        configuration.pingInterval = .milliseconds(150)
+        configuration.pongTimeout = .seconds(1)
+        try await Self.withWebSocket(configuration: configuration) { input, _ in
+            try await input.forEachMessage { _ in }
+        } body: { peer in
+            func readPing(_ peer: inout Peer) async throws -> [UInt8] {
+                try await peer.expect([0x89])
+                let length = try await peer.read(1)[0]
+                try #require(length <= 125)
+                return try await peer.read(Int(length))
+            }
+
+            let first = try await readPing(&peer)
+            let pong: [UInt8] = [0x8a, UInt8(first.count) | 0x80, 0, 0, 0, 0] + first
+            try await peer.send(pong)
+            let second = try await readPing(&peer)
+            #expect(first != second)
+            try await peer.send(pong + Self.textA)
+            try await peer.expectEOF()
+        }
+    }
+
+    @available(anyAppleOS 27.0, *)
+    @Test("Inbound traffic renews the read deadline and completed writes clear their deadlines")
+    func activeDeadlines() async throws {
+        var configuration = NIOHTTPServer.WebSocketConfiguration()
+        configuration.readIdleTimeout = .seconds(2)
+        configuration.writeTimeout = .milliseconds(300)
+        try await Self.withWebSocket(configuration: configuration) { peer in
+            // Each pause exceeds the write deadline. Six echoes span more than one read budget.
+            for byte in UInt8(48)..<54 {
+                try await peer.send([0x81, 0x81, 0, 0, 0, 0, byte])
+                try await peer.expect([0x81, 1, byte])
+                try await Task.sleep(for: .milliseconds(500))
+            }
+            try await peer.expectEOF()
+        }
+    }
+
+    @available(anyAppleOS 27.0, *)
     @Test(
         "The Close deadline disconnects an unresponsive peer even before the route returns",
         arguments: [false, true]
