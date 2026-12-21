@@ -59,12 +59,13 @@ final class ConnectionIdleTimeoutHandler: ChannelDuplexHandler, RemovableChannel
     }
 
     func write(context: ChannelHandlerContext, data: NIOAny, promise: EventLoopPromise<Void>?) {
-        let part = self.unwrapOutboundIn(data)
-        context.write(data, promise: promise)
-        if case .end = part {
+        if case .end = self.unwrapOutboundIn(data) {
             // The response is complete; the connection is now between requests, so re-arm idle.
+            // This happens before forwarding, as `HTTPServerPipelineHandler` may deliver the next pipelined request
+            // from inside this write.
             self.scheduleTimeout(context: context)
         }
+        context.write(data, promise: promise)
     }
 
     func handlerRemoved(context: ChannelHandlerContext) {
@@ -161,11 +162,13 @@ final class RequestTimeoutHandler: ChannelDuplexHandler, RemovableChannelHandler
     }
 
     func write(context: ChannelHandlerContext, data: NIOAny, promise: EventLoopPromise<Void>?) {
-        context.write(data, promise: promise)
         if case .end = self.unwrapOutboundIn(data) {
+            // This happens before forwarding, as `HTTPServerPipelineHandler` may deliver the next pipelined request
+            // from inside this write.
             self.responseEnded = true
             self.rescheduleHeaderTimeoutIfRequestCompleted(context: context)
         }
+        context.write(data, promise: promise)
     }
 
     func handlerRemoved(context: ChannelHandlerContext) {
