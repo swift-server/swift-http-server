@@ -124,4 +124,89 @@ struct NIOHTTPServerResponseSenderTests {
             try await sender.sendAndFinish(.init(status: .continue), buffer: &buffer)
         }
     }
+
+    @Test("Buffered response rejects body for 204 No Content")
+    @available(anyAppleOS 27.0, *)
+    func testBufferedResponseRejectsBodyForNoContent() async throws {
+        await #expect(processExitsWith: .failure) {
+            let (writer, _) = NIOAsyncChannelOutboundWriter<HTTPResponsePart>.makeTestingWriter()
+            let sender = NIOHTTPServer.ResponseSender(writer: writer, exchangeState: .init(state: .init()))
+            var buffer = UniqueArray<UInt8>(copying: [1])
+            try await sender.sendAndFinish(.init(status: .noContent), buffer: &buffer)
+        }
+    }
+
+    @Test("Buffered response rejects body for 304 Not Modified")
+    @available(anyAppleOS 27.0, *)
+    func testBufferedResponseRejectsBodyForNotModified() async throws {
+        await #expect(processExitsWith: .failure) {
+            let (writer, _) = NIOAsyncChannelOutboundWriter<HTTPResponsePart>.makeTestingWriter()
+            let sender = NIOHTTPServer.ResponseSender(writer: writer, exchangeState: .init(state: .init()))
+            var buffer = UniqueArray<UInt8>(copying: [1])
+            try await sender.sendAndFinish(.init(status: .notModified), buffer: &buffer)
+        }
+    }
+
+    @Test("Buffered response rejects body for informational status")
+    @available(anyAppleOS 27.0, *)
+    func testBufferedResponseRejectsBodyForInformationalStatus() async throws {
+        await #expect(processExitsWith: .failure) {
+            let (writer, _) = NIOAsyncChannelOutboundWriter<HTTPResponsePart>.makeTestingWriter()
+            let sender = NIOHTTPServer.ResponseSender(writer: writer, exchangeState: .init(state: .init()))
+            var buffer = UniqueArray<UInt8>(copying: [1])
+            try await sender.sendAndFinish(.init(status: .continue), buffer: &buffer)
+        }
+    }
+
+    @Test("Response writer rejects body for 204 No Content")
+    @available(anyAppleOS 27.0, *)
+    func testResponseWriterRejectsBodyForNoContent() async throws {
+        await #expect(processExitsWith: .failure) {
+            let (outboundWriter, _) = NIOAsyncChannelOutboundWriter<HTTPResponsePart>.makeTestingWriter()
+            var sender = NIOHTTPServer.ResponseSender(writer: outboundWriter, exchangeState: .init(state: .init()))
+            var responseWriter = try await sender.send(.init(status: .noContent))
+            var buffer = UniqueArray<UInt8>(copying: [1])
+            try await responseWriter.write(buffer: &buffer)
+        }
+    }
+
+    @Test("Response writer rejects body for 304 Not Modified")
+    @available(anyAppleOS 27.0, *)
+    func testResponseWriterRejectsBodyForNotModified() async throws {
+        await #expect(processExitsWith: .failure) {
+            let (outboundWriter, _) = NIOAsyncChannelOutboundWriter<HTTPResponsePart>.makeTestingWriter()
+            var sender = NIOHTTPServer.ResponseSender(writer: outboundWriter, exchangeState: .init(state: .init()))
+            var responseWriter = try await sender.send(.init(status: .notModified))
+            var buffer = UniqueArray<UInt8>(copying: [1])
+            try await responseWriter.write(buffer: &buffer)
+        }
+    }
+
+    @Test("Response writer rejects body for informational status")
+    @available(anyAppleOS 27.0, *)
+    func testResponseWriterRejectsBodyForInformationalStatus() async throws {
+        await #expect(processExitsWith: .failure) {
+            let (outboundWriter, _) = NIOAsyncChannelOutboundWriter<HTTPResponsePart>.makeTestingWriter()
+            var responseWriter = NIOHTTPServer.ResponseSender.Writer(
+                writer: outboundWriter,
+                exchangeState: .init(state: .init()),
+                status: .continue
+            )
+            var buffer = UniqueArray<UInt8>(copying: [1])
+            try await responseWriter.write(buffer: &buffer)
+        }
+    }
+
+    @Test("204 No Content may finish without a body")
+    @available(anyAppleOS 27.0, *)
+    func testNoContentMayFinishWithoutBody() async throws {
+        let (outboundWriter, sink) = NIOAsyncChannelOutboundWriter<HTTPResponsePart>.makeTestingWriter()
+        let sender = NIOHTTPServer.ResponseSender(writer: outboundWriter, exchangeState: .init(state: .init()))
+        let responseWriter = try await sender.send(.init(status: .noContent))
+        try await responseWriter.finish(trailer: nil)
+
+        var iterator = sink.makeAsyncIterator()
+        #expect(await iterator.next() == .head(.init(status: .noContent)))
+        #expect(await iterator.next() == .end(nil))
+    }
 }
