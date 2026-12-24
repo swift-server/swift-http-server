@@ -29,86 +29,64 @@ import NIOQUICHelpers
 struct ConnectionEventsTests {
     static let logger = Logger(label: "ConnectionEventsTests")
 
-    #if HTTP3
-    // The remote addresses are what the paths below report, converted the way the server converts them.
-
-    /// The address the client connected from, before any migration.
+    /// The path the client connected on, before any migration.
     @available(anyAppleOS 27.0, *)
-    static var originalAddress: NIOHTTPServer.SocketAddress { try! .init(originalPath.remoteAddress) }
-
-    @available(anyAppleOS 27.0, *)
-    static var migratedAddress: NIOHTTPServer.SocketAddress { try! .init(migratedPath.remoteAddress) }
-
-    /// A path update reporting `ipAddress` and `port` as the active path.
-    @available(anyAppleOS 27.0, *)
-    static func path(_ ipAddress: String, port: Int, isValidated: Bool = true) -> QUICPathUpdateEvent {
-        // Not `makeAddressResolvingHost`: the system resolver can answer an IPv4 literal with a synthesized IPv6 address
-        // (NAT64), which depends on the process and network the tests run in.
-        QUICPathUpdateEvent(
-            remoteAddress: try! NIOCore.SocketAddress(ipAddress: ipAddress, port: port),
-            isValidated: isValidated
-        )
+    static var originalPath: NIOHTTPServer.RemotePath {
+        .init(address: .ipv4(host: "203.0.113.7", port: 50000), validation: .validated)
     }
 
     @available(anyAppleOS 27.0, *)
-    static var originalPath: QUICPathUpdateEvent { path("203.0.113.7", port: 50000) }
+    static var migratedPath: NIOHTTPServer.RemotePath {
+        .init(address: .ipv4(host: "192.0.2.1", port: 4433), validation: .validated)
+    }
 
     @available(anyAppleOS 27.0, *)
-    static var migratedPath: QUICPathUpdateEvent { path("192.0.2.1", port: 4433) }
-
-    @available(anyAppleOS 27.0, *)
-    static var secondMigratedPath: QUICPathUpdateEvent { path("192.0.2.2", port: 4434) }
+    static var secondMigratedPath: NIOHTTPServer.RemotePath {
+        .init(address: .ipv4(host: "192.0.2.2", port: 4434), validation: .validated)
+    }
 
     /// How long to wait for something that should happen promptly before concluding it never will.
     static let deliveryWindow = Duration.seconds(5)
 
-    // MARK: - The connection channel's handler
+    // MARK: - The context
 
     @available(anyAppleOS 27.0, *)
-    @Test("An event fired into the connection's pipeline updates its remote address")
-    func eventUpdatesRemoteAddress() throws {
-        let context = Self.makeContext(path: Self.originalPath)
-        let channel = try Self.makeConnectionChannel(keepingCurrent: context)
+    @Test("An event received by the context updates its remote path")
+    func eventUpdatesRemotePath() {
+        let context = NIOHTTPServer.ConnectionContext(httpVersion: .http2, remotePath: Self.originalPath)
 
-        channel.pipeline.fireUserInboundEventTriggered(
-            Self.migratedPath
-        )
+        context.connectionEventReceived(.networkPathChange(Self.migratedPath))
 
-        #expect(context.remoteAddress == Self.migratedAddress)
+        #expect(context.remotePath == Self.migratedPath)
     }
 
     @available(anyAppleOS 27.0, *)
     @Test("A handler receives the events that happen while its operation runs")
     func handlerReceivesEventsDuringOperation() async throws {
-        let context = Self.makeContext(path: Self.originalPath)
-        let channel = try Self.makeConnectionChannel(keepingCurrent: context)
-        let received = NIOLockedValueBox<[QUICPathUpdateEvent]>([])
+        let context = NIOHTTPServer.ConnectionContext(httpVersion: .http2, remotePath: Self.originalPath)
+        let received = NIOLockedValueBox<[NIOHTTPServer.ConnectionEvent]>([])
 
         await context.withConnectionEventHandler {
-            channel.pipeline.fireUserInboundEventTriggered(
-                Self.migratedPath
-            )
-            channel.pipeline.fireUserInboundEventTriggered(
-                Self.secondMigratedPath
-            )
+            context.connectionEventReceived(.networkPathChange(Self.migratedPath))
+            context.connectionEventReceived(.networkPathChange(Self.secondMigratedPath))
         } onEvent: { event in
             received.withLockedValue { $0.append(event) }
         }
 
         #expect(
             received.withLockedValue { $0 } == [
-                Self.originalPath,
-                Self.migratedPath,
-                Self.secondMigratedPath,
+                .networkPathChange(Self.originalPath),
+                .networkPathChange(Self.migratedPath),
+                .networkPathChange(Self.secondMigratedPath),
             ]
         )
     }
 
     @available(anyAppleOS 27.0, *)
-    @Test("A handler is first called with the current address, before its operation starts")
-    func handlerIsFirstCalledWithCurrentAddressBeforeOperation() async throws {
-        let context = Self.makeContext(path: Self.originalPath)
-        let received = NIOLockedValueBox<[QUICPathUpdateEvent]>([])
+    @Test("A handler is first called with the current path, before its operation starts")
+    func handlerIsFirstCalledWithCurrentPathBeforeOperation() async throws {
+        let context = NIOHTTPServer.ConnectionContext(httpVersion: .http2, remotePath: Self.originalPath)
+        let received = NIOLockedValueBox<[NIOHTTPServer.ConnectionEvent]>([])
 
         let receivedWhenOperationStarted = await context.withConnectionEventHandler {
             received.withLockedValue { $0 }
@@ -116,32 +94,29 @@ struct ConnectionEventsTests {
             received.withLockedValue { $0.append(event) }
         }
 
-        #expect(receivedWhenOperationStarted == [Self.originalPath])
+        #expect(receivedWhenOperationStarted == [.networkPathChange(Self.originalPath)])
     }
 
     @available(anyAppleOS 27.0, *)
-    @Test("The first call reflects the address as of registration, not the address the connection started with")
-    func firstCallReflectsAddressAtRegistration() async throws {
-        let context = Self.makeContext(path: Self.originalPath)
-        let channel = try Self.makeConnectionChannel(keepingCurrent: context)
-        let received = NIOLockedValueBox<[QUICPathUpdateEvent]>([])
+    @Test("The first call reflects the path as of registration, not the path the connection started on")
+    func firstCallReflectsPathAtRegistration() async throws {
+        let context = NIOHTTPServer.ConnectionContext(httpVersion: .http2, remotePath: Self.originalPath)
+        let received = NIOLockedValueBox<[NIOHTTPServer.ConnectionEvent]>([])
 
-        channel.pipeline.fireUserInboundEventTriggered(
-            Self.migratedPath
-        )
+        context.connectionEventReceived(.networkPathChange(Self.migratedPath))
         await context.withConnectionEventHandler {
         } onEvent: { event in
             received.withLockedValue { $0.append(event) }
         }
 
-        #expect(received.withLockedValue { $0 } == [Self.migratedPath])
+        #expect(received.withLockedValue { $0 } == [.networkPathChange(Self.migratedPath)])
     }
 
     @available(anyAppleOS 27.0, *)
-    @Test("A handler isn't called when the address is unknown")
-    func handlerIsNotCalledWhenAddressIsUnknown() async throws {
-        let context = Self.makeContext(path: nil)
-        let received = NIOLockedValueBox<[QUICPathUpdateEvent]>([])
+    @Test("A handler isn't called when the path is unknown")
+    func handlerIsNotCalledWhenPathIsUnknown() async throws {
+        let context = NIOHTTPServer.ConnectionContext(httpVersion: .http2, remotePath: nil)
+        let received = NIOLockedValueBox<[NIOHTTPServer.ConnectionEvent]>([])
 
         await context.withConnectionEventHandler {
         } onEvent: { event in
@@ -152,31 +127,42 @@ struct ConnectionEventsTests {
     }
 
     @available(anyAppleOS 27.0, *)
-    @Test("A path being validated is delivered without changing the address, and the first call reports its status")
+    @Test("A path being validated is delivered and updates the path's validation; the first call reports its status")
     func validationIsDeliveredAndReportedInTheFirstCall() async throws {
-        let context = Self.makeContext(path: Self.originalPath)
-        let channel = try Self.makeConnectionChannel(keepingCurrent: context)
-        let received = NIOLockedValueBox<[QUICPathUpdateEvent]>([])
-        let unvalidatedMigratedPath = Self.path("192.0.2.1", port: 4433, isValidated: false)
+        let context = NIOHTTPServer.ConnectionContext(httpVersion: .http2, remotePath: Self.originalPath)
+        let received = NIOLockedValueBox<[NIOHTTPServer.ConnectionEvent]>([])
+        let unvalidatedMigratedPath = NIOHTTPServer.RemotePath(
+            address: Self.migratedPath.address,
+            validation: .unvalidated
+        )
 
         // The client migrates, and the new path isn't validated yet when the handler is registered.
-        channel.pipeline.fireUserInboundEventTriggered(unvalidatedMigratedPath)
+        context.connectionEventReceived(.networkPathChange(unvalidatedMigratedPath))
+        #expect(context.remotePath == unvalidatedMigratedPath)
+
         await context.withConnectionEventHandler {
-            channel.pipeline.fireUserInboundEventTriggered(Self.migratedPath)
+            context.connectionEventReceived(.networkPathChange(Self.migratedPath))
         } onEvent: { event in
             received.withLockedValue { $0.append(event) }
         }
 
         // The first call reports the path as not validated, and the update that follows reports it validated.
-        #expect(received.withLockedValue { $0 } == [unvalidatedMigratedPath, Self.migratedPath])
-        #expect(context.remoteAddress == Self.migratedAddress)
+        #expect(
+            received.withLockedValue { $0 } == [
+                .networkPathChange(unvalidatedMigratedPath), .networkPathChange(Self.migratedPath),
+            ]
+        )
+        #expect(context.remotePath == Self.migratedPath)
     }
 
     @available(anyAppleOS 27.0, *)
     @Test("A handler registered while events are arriving sees every change exactly once, in order")
     func registrationIsAtomicWithEventDelivery() async throws {
         let eventCount = 3000
-        let context = Self.makeContext(path: Self.path("192.0.2.1", port: 0))
+        let context = NIOHTTPServer.ConnectionContext(
+            httpVersion: .http2,
+            remotePath: .init(address: .ipv4(host: "192.0.2.1", port: 0), validation: .validated)
+        )
         let producerIsDone = NIOLockedValueBox(false)
         let sequences = NIOLockedValueBox<[[Int]]>([])
 
@@ -184,7 +170,11 @@ struct ConnectionEventsTests {
             // Stands in for the QUIC stack, delivering one numbered event after another from another thread.
             group.addTask {
                 for port in 1...eventCount {
-                    context.connectionEventReceived(Self.path("192.0.2.1", port: port))
+                    context.connectionEventReceived(
+                        .networkPathChange(
+                            .init(address: .ipv4(host: "192.0.2.1", port: port), validation: .validated)
+                        )
+                    )
                     await Task.yield()
                 }
                 producerIsDone.withLockedValue { $0 = true }
@@ -195,7 +185,7 @@ struct ConnectionEventsTests {
                 await context.withConnectionEventHandler {
                     await Task.yield()
                 } onEvent: { event in
-                    guard let port = event.remoteAddress.port else { return }
+                    guard case .networkPathChange(let path) = event, let port = path.address.port else { return }
                     ports.withLockedValue { $0.append(port) }
                 }
                 sequences.withLockedValue { $0.append(ports.withLockedValue { $0 }) }
@@ -215,16 +205,13 @@ struct ConnectionEventsTests {
     @available(anyAppleOS 27.0, *)
     @Test("Every registered handler receives each event")
     func everyRegisteredHandlerReceivesEachEvent() async throws {
-        let context = Self.makeContext(path: Self.originalPath)
-        let channel = try Self.makeConnectionChannel(keepingCurrent: context)
-        let receivedByOuter = NIOLockedValueBox<[QUICPathUpdateEvent]>([])
-        let receivedByInner = NIOLockedValueBox<[QUICPathUpdateEvent]>([])
+        let context = NIOHTTPServer.ConnectionContext(httpVersion: .http2, remotePath: Self.originalPath)
+        let receivedByOuter = NIOLockedValueBox<[NIOHTTPServer.ConnectionEvent]>([])
+        let receivedByInner = NIOLockedValueBox<[NIOHTTPServer.ConnectionEvent]>([])
 
         await context.withConnectionEventHandler {
             await context.withConnectionEventHandler {
-                channel.pipeline.fireUserInboundEventTriggered(
-                    Self.migratedPath
-                )
+                context.connectionEventReceived(.networkPathChange(Self.migratedPath))
             } onEvent: { event in
                 receivedByInner.withLockedValue { $0.append(event) }
             }
@@ -234,41 +221,34 @@ struct ConnectionEventsTests {
 
         #expect(
             receivedByOuter.withLockedValue { $0 } == [
-                Self.originalPath, Self.migratedPath,
+                .networkPathChange(Self.originalPath), .networkPathChange(Self.migratedPath),
             ]
         )
         #expect(
             receivedByInner.withLockedValue { $0 } == [
-                Self.originalPath, Self.migratedPath,
+                .networkPathChange(Self.originalPath), .networkPathChange(Self.migratedPath),
             ]
         )
     }
 
     @available(anyAppleOS 27.0, *)
-    @Test("A handler is only told about the address as of registration and the changes during its operation")
+    @Test("A handler is only told about the path as of registration and the changes during its operation")
     func handlerIgnoresEventsOutsideItsOperation() async throws {
-        let context = Self.makeContext(path: Self.originalPath)
-        let channel = try Self.makeConnectionChannel(keepingCurrent: context)
-        let received = NIOLockedValueBox<[QUICPathUpdateEvent]>([])
+        let context = NIOHTTPServer.ConnectionContext(httpVersion: .http2, remotePath: Self.originalPath)
+        let received = NIOLockedValueBox<[NIOHTTPServer.ConnectionEvent]>([])
 
-        channel.pipeline.fireUserInboundEventTriggered(
-            Self.migratedPath
-        )
+        context.connectionEventReceived(.networkPathChange(Self.migratedPath))
         await context.withConnectionEventHandler {
-            channel.pipeline.fireUserInboundEventTriggered(
-                Self.secondMigratedPath
-            )
+            context.connectionEventReceived(.networkPathChange(Self.secondMigratedPath))
         } onEvent: { event in
             received.withLockedValue { $0.append(event) }
         }
-        channel.pipeline.fireUserInboundEventTriggered(
-            Self.originalPath
-        )
+        context.connectionEventReceived(.networkPathChange(Self.originalPath))
 
         // The change from before the operation isn't replayed as an event, and the one after it isn't delivered.
         #expect(
             received.withLockedValue { $0 } == [
-                Self.migratedPath, Self.secondMigratedPath,
+                .networkPathChange(Self.migratedPath), .networkPathChange(Self.secondMigratedPath),
             ]
         )
     }
@@ -276,9 +256,8 @@ struct ConnectionEventsTests {
     @available(anyAppleOS 27.0, *)
     @Test("A handler is removed, and the error propagates, when its operation throws")
     func handlerIsRemovedWhenOperationThrows() async throws {
-        let context = Self.makeContext(path: Self.originalPath)
-        let channel = try Self.makeConnectionChannel(keepingCurrent: context)
-        let received = NIOLockedValueBox<[QUICPathUpdateEvent]>([])
+        let context = NIOHTTPServer.ConnectionContext(httpVersion: .http2, remotePath: Self.originalPath)
+        let received = NIOLockedValueBox<[NIOHTTPServer.ConnectionEvent]>([])
 
         await #expect(throws: TestError.intentional) {
             try await context.withConnectionEventHandler {
@@ -287,18 +266,16 @@ struct ConnectionEventsTests {
                 received.withLockedValue { $0.append(event) }
             }
         }
-        channel.pipeline.fireUserInboundEventTriggered(
-            Self.migratedPath
-        )
+        context.connectionEventReceived(.networkPathChange(Self.migratedPath))
 
-        // Only the call made when it was registered: the change fired once the operation had thrown isn't delivered.
-        #expect(received.withLockedValue { $0 } == [Self.originalPath])
+        // Only the call made when it was registered: the change received once the operation had thrown isn't delivered.
+        #expect(received.withLockedValue { $0 } == [.networkPathChange(Self.originalPath)])
     }
 
     @available(anyAppleOS 27.0, *)
     @Test("The operation's result is returned")
     func operationResultIsReturned() async throws {
-        let context = Self.makeContext(path: Self.originalPath)
+        let context = NIOHTTPServer.ConnectionContext(httpVersion: .http2, remotePath: Self.originalPath)
 
         let result = await context.withConnectionEventHandler {
             "result"
@@ -311,7 +288,7 @@ struct ConnectionEventsTests {
     @available(anyAppleOS 27.0, *)
     @Test("An actor-isolated caller can use its isolated state in the operation, which runs on that actor")
     func operationCanUseActorIsolatedState() async throws {
-        let context = Self.makeContext(path: Self.originalPath)
+        let context = NIOHTTPServer.ConnectionContext(httpVersion: .http2, remotePath: Self.originalPath)
         let caller = IsolatedCaller()
 
         let count = await caller.runOperation(on: context)
@@ -320,49 +297,106 @@ struct ConnectionEventsTests {
     }
 
     @available(anyAppleOS 27.0, *)
-    @Test("The remote address is already updated when a handler is called, and can be read from it")
-    func remoteAddressIsUpdatedBeforeHandlersAreCalled() async throws {
-        let context = Self.makeContext(path: Self.originalPath)
-        let channel = try Self.makeConnectionChannel(keepingCurrent: context)
-        let addressesSeenByHandler = NIOLockedValueBox<[NIOHTTPServer.SocketAddress?]>([])
+    @Test("The remote path is already updated when a handler is called, and can be read from it")
+    func remotePathIsUpdatedBeforeHandlersAreCalled() async throws {
+        let context = NIOHTTPServer.ConnectionContext(httpVersion: .http2, remotePath: Self.originalPath)
+        let pathsSeenByHandler = NIOLockedValueBox<[NIOHTTPServer.RemotePath?]>([])
 
         await context.withConnectionEventHandler {
-            channel.pipeline.fireUserInboundEventTriggered(
-                Self.migratedPath
-            )
+            context.connectionEventReceived(.networkPathChange(Self.migratedPath))
         } onEvent: { _ in
-            // Reading the address from inside a handler mustn't wait for the lock the handler is running under.
-            addressesSeenByHandler.withLockedValue { $0.append(context.remoteAddress) }
+            // Reading the path from inside a handler mustn't wait for the lock the handler is running under.
+            pathsSeenByHandler.withLockedValue { $0.append(context.remotePath) }
         }
 
         // Once for the call made on registration, and once for the change.
-        #expect(addressesSeenByHandler.withLockedValue { $0 } == [Self.originalAddress, Self.migratedAddress])
+        #expect(pathsSeenByHandler.withLockedValue { $0 } == [Self.originalPath, Self.migratedPath])
     }
 
+    // MARK: - The connection channel's handler
+
     @available(anyAppleOS 27.0, *)
-    @Test("Events carry on down the pipeline")
-    func eventsAreForwarded() throws {
-        let context = Self.makeContext(path: Self.originalPath)
+    @Test("An event the handler doesn't recognise changes nothing, reaches no handlers, and is passed on")
+    func unrecognisedEventIsOnlyForwarded() async throws {
+        let context = NIOHTTPServer.ConnectionContext(httpVersion: .http2, remotePath: Self.originalPath)
         let channel = try Self.makeConnectionChannel(keepingCurrent: context)
         let recorder = UserEventRecorder()
         try channel.pipeline.syncOperations.addHandler(recorder)
+        let received = NIOLockedValueBox<[NIOHTTPServer.ConnectionEvent]>([])
 
-        channel.pipeline.fireUserInboundEventTriggered(
-            Self.migratedPath
-        )
-        channel.pipeline.fireUserInboundEventTriggered(ChannelEvent.inputClosed)
+        await context.withConnectionEventHandler {
+            channel.pipeline.fireUserInboundEventTriggered(ChannelEvent.inputClosed)
+            channel.pipeline.fireUserInboundEventTriggered(UnrelatedEvent())
+        } onEvent: { event in
+            received.withLockedValue { $0.append(event) }
+        }
 
+        // Only the call made on registration: neither event was reported, and the path is as it was.
+        #expect(received.withLockedValue { $0 } == [.networkPathChange(Self.originalPath)])
+        #expect(context.remotePath == Self.originalPath)
+
+        // Both were still passed on.
         #expect(recorder.events.count == 2)
-        #expect(recorder.events.first as? QUICPathUpdateEvent == Self.migratedPath)
-        #expect(recorder.events.last as? ChannelEvent == .inputClosed)
+        #expect(recorder.events.first as? ChannelEvent == .inputClosed)
+        #expect(recorder.events.last as? UnrelatedEvent == UnrelatedEvent())
     }
+
+    #if HTTP3
+    @available(anyAppleOS 27.0, *)
+    @Test("A path update from the QUIC stack is reported as a network path change, with its validation status")
+    func quicPathUpdateIsReportedAsNetworkPathChange() async throws {
+        let context = NIOHTTPServer.ConnectionContext(httpVersion: .http3, remotePath: Self.originalPath)
+        let channel = try Self.makeConnectionChannel(keepingCurrent: context)
+        let received = NIOLockedValueBox<[NIOHTTPServer.ConnectionEvent]>([])
+        let unvalidatedUpdate = Self.quicPathUpdate("192.0.2.1", port: 4433, isValidated: false)
+        let validatedUpdate = Self.quicPathUpdate("192.0.2.1", port: 4433, isValidated: true)
+
+        await context.withConnectionEventHandler {
+            // The client migrates, and then the new path is validated.
+            channel.pipeline.fireUserInboundEventTriggered(unvalidatedUpdate)
+            #expect(context.remotePath == Self.remotePath(of: unvalidatedUpdate))
+            #expect(context.remotePath?.validation == .unvalidated)
+
+            channel.pipeline.fireUserInboundEventTriggered(validatedUpdate)
+            #expect(context.remotePath == Self.remotePath(of: validatedUpdate))
+            #expect(context.remotePath?.validation == .validated)
+        } onEvent: { event in
+            received.withLockedValue { $0.append(event) }
+        }
+
+        #expect(
+            received.withLockedValue { $0 } == [
+                .networkPathChange(Self.originalPath),
+                .networkPathChange(Self.remotePath(of: unvalidatedUpdate)),
+                .networkPathChange(Self.remotePath(of: validatedUpdate)),
+            ]
+        )
+    }
+
+    @available(anyAppleOS 27.0, *)
+    @Test("A path update from the QUIC stack carries on down the pipeline")
+    func quicPathUpdateIsForwarded() throws {
+        let context = NIOHTTPServer.ConnectionContext(httpVersion: .http3, remotePath: Self.originalPath)
+        let channel = try Self.makeConnectionChannel(keepingCurrent: context)
+        let recorder = UserEventRecorder()
+        try channel.pipeline.syncOperations.addHandler(recorder)
+        let update = Self.quicPathUpdate("192.0.2.1", port: 4433, isValidated: true)
+
+        channel.pipeline.fireUserInboundEventTriggered(update)
+
+        #expect(recorder.events.count == 1)
+        #expect(recorder.events.first as? QUICPathUpdateEvent == update)
+    }
+    #endif
 
     // MARK: - End to end
 
-    /// Only HTTP/3 connections can migrate to a new network path, so only their pipelines report connection events.
+    #if HTTP3
+    /// Only HTTP/3 connections can migrate to a new network path, so only their pipelines see the QUIC stack's path
+    /// updates.
     @available(anyAppleOS 27.0, *)
-    @Test("A request handler observes its connection's remote address changing")
-    func requestHandlerObservesRemoteAddressChange() async throws {
+    @Test("A request handler observes its connection's remote path changing")
+    func requestHandlerObservesRemotePathChange() async throws {
         let (server, clientConfiguration) = try TestHelpers.makeServerAndClientConfiguration(
             for: .http3,
             clientLogger: Self.logger,
@@ -371,11 +405,12 @@ struct ConnectionEventsTests {
 
         let observed = NIOLockedValueBox<
             (
-                firstCall: [QUICPathUpdateEvent], event: QUICPathUpdateEvent?,
-                remoteAddress: NIOHTTPServer.SocketAddress?
+                firstCall: [NIOHTTPServer.ConnectionEvent], initialPath: NIOHTTPServer.RemotePath?,
+                event: NIOHTTPServer.ConnectionEvent?, pathAfterEvent: NIOHTTPServer.RemotePath?
             )
-        >(([], nil, nil))
-        let received = NIOLockedValueBox<[QUICPathUpdateEvent]>([])
+        >(([], nil, nil, nil))
+        let received = NIOLockedValueBox<[NIOHTTPServer.ConnectionEvent]>([])
+        let migration = Self.quicPathUpdate("192.0.2.1", port: 4433, isValidated: true)
 
         try await TestHelpers.withClientServerConnection(
             clientConfiguration: clientConfiguration,
@@ -383,22 +418,25 @@ struct ConnectionEventsTests {
             serverHandler: HTTPServerClosureRequestHandler { _, requestContext, reader, responseSender in
                 var reader = reader
 
-                // Stands in for the QUIC stack reporting a migration on the connection carrying this request. The
-                // request's stream channel is a child of that connection's channel.
+                // The request's stream channel is a child of the connection's channel.
                 let connectionChannel = requestContext.channel.parent!
-                let (events, eventsContinuation) = AsyncStream.makeStream(of: QUICPathUpdateEvent.self)
+                let (events, eventsContinuation) = AsyncStream.makeStream(of: NIOHTTPServer.ConnectionEvent.self)
 
                 // Only the long-running part of the handler goes inside the operation: it is a closure, so it can use
                 // the noncopyable `reader` but cannot consume the `responseSender` that it captures.
                 try await requestContext.withConnectionEventHandler {
                     // What `onEvent` was called with before the operation started: the path the client connected on.
                     let firstCall = received.withLockedValue { $0 }
+                    let initialPath = requestContext.connectionContext.remotePath
 
-                    connectionChannel.pipeline.fireUserInboundEventTriggered(
-                        Self.migratedPath
+                    // Stands in for the QUIC stack reporting a migration on the connection carrying this request.
+                    connectionChannel.pipeline.fireUserInboundEventTriggered(migration)
+                    let event = await Self.firstEvent(
+                        of: events,
+                        equalTo: .networkPathChange(Self.remotePath(of: migration))
                     )
-                    let event = await Self.firstEvent(of: events, equalTo: Self.migratedPath)
-                    observed.withLockedValue { $0 = (firstCall, event, requestContext.remoteAddress) }
+                    let pathAfterEvent = requestContext.connectionContext.remotePath
+                    observed.withLockedValue { $0 = (firstCall, initialPath, event, pathAfterEvent) }
 
                     try await reader.read { _, _ in }
                 } onEvent: { event in
@@ -414,13 +452,18 @@ struct ConnectionEventsTests {
             let clientPort = try #require(connection.localPort)
             try await Self.sendRequestAndAwaitResponse(on: connection, httpVersion: .http3)
 
-            let (firstCall, event, remoteAddress) = observed.withLockedValue { $0 }
+            let (firstCall, initialPath, event, pathAfterEvent) = observed.withLockedValue { $0 }
             // The QUIC stack sends no event for the path the connection starts on, so the server reports it itself.
             #expect(firstCall.count == 1)
-            #expect(firstCall.first?.remoteAddress.port == clientPort)
-            #expect(firstCall.first?.isValidated == true)
-            #expect(event == Self.migratedPath)
-            #expect(remoteAddress == Self.migratedAddress)
+            guard case .networkPathChange(let firstPath) = firstCall.first else {
+                Issue.record("Expected a network path change, got \(String(describing: firstCall.first))")
+                return
+            }
+            #expect(firstPath.address.port == clientPort)
+            #expect(firstPath.validation == .validated)
+            #expect(initialPath == firstPath)
+            #expect(event == .networkPathChange(Self.remotePath(of: migration)))
+            #expect(pathAfterEvent == Self.remotePath(of: migration))
         }
     }
     #endif
@@ -438,14 +481,22 @@ struct ConnectionEventsTests {
         )
 
         let observed = NIOLockedValueBox<
-            (localAddress: NIOHTTPServer.SocketAddress?, remoteAddress: NIOHTTPServer.SocketAddress?)
-        >((nil, nil))
+            (
+                localAddress: NIOHTTPServer.SocketAddress?, remoteAddress: NIOHTTPServer.SocketAddress?,
+                validation: NIOHTTPServer.RemotePath.Validation?
+            )
+        >((nil, nil, nil))
 
         try await TestHelpers.withClientServerConnection(
             clientConfiguration: clientConfiguration,
             server: server,
             serverHandler: HTTPServerClosureRequestHandler { _, requestContext, _, responseSender in
-                observed.withLockedValue { $0 = (requestContext.localAddress, requestContext.remoteAddress) }
+                observed.withLockedValue {
+                    $0 = (
+                        requestContext.localAddress, requestContext.remoteAddress,
+                        requestContext.connectionContext.remotePath?.validation
+                    )
+                }
 
                 var body = UniqueArray<UInt8>(copying: [])
                 try await responseSender.sendAndFinish(.init(status: .ok), buffer: &body)
@@ -455,24 +506,20 @@ struct ConnectionEventsTests {
             let clientPort = try #require(connection.localPort)
             try await Self.sendRequestAndAwaitResponse(on: connection, httpVersion: httpVersion)
 
-            let (localAddress, remoteAddress) = observed.withLockedValue { $0 }
+            let (localAddress, remoteAddress, validation) = observed.withLockedValue { $0 }
             #expect(localAddress?.port == serverAddress.port)
             #expect(remoteAddress?.port == clientPort)
+
+            // Only QUIC validates paths.
+            #if HTTP3
+            #expect(validation == (httpVersion == .http3 ? .validated : .notApplicable))
+            #else
+            #expect(validation == .notApplicable)
+            #endif
         }
     }
 
     // MARK: - Helpers
-
-    #if HTTP3
-    /// A context for an HTTP/3 connection that starts out on `path`. The QUIC stack sends no event for the initial path.
-    @available(anyAppleOS 27.0, *)
-    private static func makeContext(path: QUICPathUpdateEvent?) -> NIOHTTPServer.ConnectionContext {
-        let context = NIOHTTPServer.ConnectionContext(httpVersion: .http3)
-        if let path {
-            context.connectionEventReceived(path)
-        }
-        return context
-    }
 
     /// An `EmbeddedChannel` standing in for a connection channel, whose pipeline keeps `context` current.
     @available(anyAppleOS 27.0, *)
@@ -484,13 +531,32 @@ struct ConnectionEventsTests {
         return channel
     }
 
+    #if HTTP3
+    /// A path update from the QUIC stack reporting `ipAddress` and `port` as the active path.
+    @available(anyAppleOS 27.0, *)
+    private static func quicPathUpdate(_ ipAddress: String, port: Int, isValidated: Bool) -> QUICPathUpdateEvent {
+        QUICPathUpdateEvent(
+            remoteAddress: try! NIOCore.SocketAddress(ipAddress: ipAddress, port: port),
+            isValidated: isValidated
+        )
+    }
+
+    /// The path to the peer that `update` should be reported as, converted the way the server converts it.
+    @available(anyAppleOS 27.0, *)
+    private static func remotePath(of update: QUICPathUpdateEvent) -> NIOHTTPServer.RemotePath {
+        NIOHTTPServer.RemotePath(
+            address: try! .init(update.remoteAddress),
+            validation: update.isValidated ? .validated : .unvalidated
+        )
+    }
+
     /// Returns `expected` once `events` yields it, or `nil` if it doesn't arrive within ``deliveryWindow``.
     @available(anyAppleOS 27.0, *)
     private static func firstEvent(
-        of events: AsyncStream<QUICPathUpdateEvent>,
-        equalTo expected: QUICPathUpdateEvent
-    ) async -> QUICPathUpdateEvent? {
-        await withTaskGroup(of: QUICPathUpdateEvent?.self) { group in
+        of events: AsyncStream<NIOHTTPServer.ConnectionEvent>,
+        equalTo expected: NIOHTTPServer.ConnectionEvent
+    ) async -> NIOHTTPServer.ConnectionEvent? {
+        await withTaskGroup(of: NIOHTTPServer.ConnectionEvent?.self) { group in
             group.addTask {
                 for await event in events where event == expected {
                     return event
@@ -527,7 +593,6 @@ struct ConnectionEventsTests {
     }
 }
 
-#if HTTP3
 /// An actor whose isolated state is used by an operation run through `withConnectionEventHandler`.
 @available(anyAppleOS 27.0, *)
 private actor IsolatedCaller {
@@ -545,6 +610,9 @@ private actor IsolatedCaller {
     }
 }
 
+/// An event that has nothing to do with connections.
+private struct UnrelatedEvent: Equatable {}
+
 /// Records the user inbound events that reach it.
 private final class UserEventRecorder: ChannelInboundHandler {
     typealias InboundIn = NIOAny
@@ -555,7 +623,6 @@ private final class UserEventRecorder: ChannelInboundHandler {
         self.events.append(event)
     }
 }
-#endif
 
 @available(anyAppleOS 27.0, *)
 extension TestClientConnection {

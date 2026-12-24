@@ -391,20 +391,15 @@ extension NIOHTTPServer {
             logger: self.logger,
             inboundConnectionInitializer: { connectionChannel, streamCreator in
                 connectionChannel.eventLoop.makeCompletedFuture {
+                    // The QUIC stack sends an event when the active path changes, but not for the path the connection
+                    // starts on, so the context starts out on it. That path is always validated, since it is the one the
+                    // handshake completed on.
                     let context = ConnectionContext(
                         httpVersion: .http3,
-                        remoteAddress: try? NIOHTTPServer.SocketAddress(connectionChannel.remoteAddress),
+                        remotePath: RemotePath(connectionChannel.remoteAddress, validation: .validated),
                         localAddress: try? NIOHTTPServer.SocketAddress(connectionChannel.localAddress),
                         validatedPeerCertificateChain: nil
                     )
-
-                    // The QUIC stack sends an event when the active path changes, but not for the path the connection
-                    // starts on, which is always validated.
-                    if let remoteAddress = connectionChannel.remoteAddress {
-                        context.connectionEventReceived(
-                            QUICPathUpdateEvent(remoteAddress: remoteAddress, isValidated: true)
-                        )
-                    }
 
                     // First in the pipeline, so that it sees the events the QUIC stack fires into the connection channel
                     // before any other handler can consume them.

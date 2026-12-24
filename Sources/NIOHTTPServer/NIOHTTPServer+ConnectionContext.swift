@@ -17,10 +17,6 @@ import NIOCore
 import NIOSSL
 public import X509
 
-#if HTTP3
-public import NIOQUICHelpers
-#endif
-
 @available(anyAppleOS 27.0, *)
 extension NIOHTTPServer {
     /// The application-level HTTP version negotiated for a connection.
@@ -40,8 +36,9 @@ extension NIOHTTPServer {
     /// Connection-scoped state.
     ///
     /// Carries connection-scoped data such as the negotiated HTTP version, the
-    /// peer / local addresses, and the peer's validated certificate chain (when
-    /// applicable), along with the events that happen on the connection.
+    /// path to the peer, the local address, and the peer's validated certificate
+    /// chain (when applicable), along with the events that happen on the
+    /// connection.
     ///
     /// User code accesses this state via the corresponding ``RequestContext``
     /// capabilities (``HTTPServerCapability/ConnectionInfo``,
@@ -54,12 +51,13 @@ extension NIOHTTPServer {
         /// The application-level HTTP version negotiated for this connection.
         public let httpVersion: HTTPVersion
 
-        /// The peer's address, when known.
+        /// The path to the peer, when its address is known.
         ///
         /// Over HTTP/3 this can change during the connection's lifetime, when the client migrates the connection to a
-        /// new network path. ``withConnectionEventHandler(operation:onEvent:)`` reports each change.
-        public var remoteAddress: NIOHTTPServer.SocketAddress? {
-            self.eventManager.remoteAddress
+        /// new network path, and when that path is validated. ``withConnectionEventHandler(operation:onEvent:)`` reports
+        /// each change.
+        public var remotePath: NIOHTTPServer.RemotePath? {
+            self.eventManager.remotePath
         }
 
         /// The local address the connection is bound to, when known.
@@ -76,43 +74,49 @@ extension NIOHTTPServer {
 
         init(
             httpVersion: HTTPVersion,
-            remoteAddress: NIOHTTPServer.SocketAddress? = nil,
+            remotePath: NIOHTTPServer.RemotePath? = nil,
             localAddress: NIOHTTPServer.SocketAddress? = nil,
             validatedPeerCertificateChain: X509.ValidatedCertificateChain? = nil
         ) {
             self.httpVersion = httpVersion
             self.localAddress = localAddress
             self.validatedPeerCertificateChain = validatedPeerCertificateChain
-            self.eventManager = ConnectionEventManager(remoteAddress: remoteAddress)
+            self.eventManager = ConnectionEventManager(remotePath: remotePath)
         }
 
-        #if HTTP3
-        /// Runs `operation` while `onEvent` is called whenever the connection's active path changes.
+        /// Runs `operation` while `onEvent` is called for each event that happens on the connection.
         ///
-        /// Use this to react to the client migrating an HTTP/3 connection to a new network path (RFC 9000 § 9), or to
-        /// that path being validated:
+        /// Use this to react to changes in the connection beneath a request, such as the path to the peer changing when
+        /// a client migrates an HTTP/3 connection to a new network path:
         ///
         /// ```swift
         /// try await requestContext.withConnectionEventHandler {
         ///     try await handleRequest()
-        /// } onEvent: { path in
-        ///     logger.info("Active path changed", metadata: ["address": "\(path.remoteAddress)"])
+        /// } onEvent: { event in
+        ///     switch event {
+        ///     case .networkPathChange(let path):
+        ///         logger.info(
+        ///             "Client migrated",
+        ///             metadata: ["address": "\(path.address)", "validation": "\(path.validation)"]
+        ///         )
+        ///     default:
+        ///         break
+        ///     }
         /// }
         /// ```
         ///
         /// `onEvent` is registered before `operation` starts and removed once it finishes, whether it returns or throws.
-        /// It is first called with the connection's current path, before `operation` starts, and then with each update
-        /// while `operation` is running, so it never misses a change or hears about one twice. Updates are not
-        /// buffered.
+        /// It is first called with the connection's current state, before `operation` starts, and then with each change
+        /// while `operation` is running, so it never misses a change or hears about one twice: there is no need to also
+        /// read the state from the context. Events are not buffered.
         ///
         /// - Parameters:
         ///   - operation: The work to run, typically the rest of the request handler.
-        ///   - onEvent: Called with the connection's current path, and then with each update to it while `operation` is
-        ///     running.
+        ///   - onEvent: Called with each event that happens on the connection while `operation` is running.
         /// - Returns: The value returned by `operation`.
         public func withConnectionEventHandler<Return, Failure: Error>(
             operation: () async throws(Failure) -> Return,
-            onEvent: sending (QUICPathUpdateEvent) -> Void
+            onEvent: sending (ConnectionEvent) -> Void
         ) async throws(Failure) -> Return {
             // The method below needs `operation` to be `sending`, because the compiler wrongly
             // treats the closure it passes to `withoutActuallyEscaping` as nonisolated, and so
@@ -125,7 +129,7 @@ extension NIOHTTPServer {
 
         private func withEventHandlerRegistered<Return, Failure: Error>(
             operation: sending () async throws(Failure) -> Return,
-            onEvent: sending (QUICPathUpdateEvent) -> Void
+            onEvent: sending (ConnectionEvent) -> Void
         ) async throws(Failure) -> Return {
             // `onEvent` is stored while `operation` runs, but is guaranteed to be removed again before this method
             // returns, so it doesn't really escape: `withoutActuallyEscaping` checks that at runtime.
@@ -141,10 +145,9 @@ extension NIOHTTPServer {
             }
         }
 
-        /// Applies a path update received on the connection to this context, then passes it to the registered handlers.
-        func connectionEventReceived(_ event: QUICPathUpdateEvent) {
+        /// Applies an `event` received on the connection to this context, then passes it to the registered handlers.
+        func connectionEventReceived(_ event: ConnectionEvent) {
             self.eventManager.send(event)
         }
-        #endif
     }
 }

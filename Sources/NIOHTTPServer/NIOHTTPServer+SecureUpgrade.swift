@@ -106,7 +106,10 @@ extension NIOHTTPServer {
                 try await requestChannel.channel.executeThenClose { inbound, outbound in
                     let context = ConnectionContext(
                         httpVersion: .http1_1,
-                        remoteAddress: try? NIOHTTPServer.SocketAddress(requestChannel.channel.channel.remoteAddress),
+                        remotePath: RemotePath(
+                            requestChannel.channel.channel.remoteAddress,
+                            validation: .notApplicable
+                        ),
                         localAddress: try? NIOHTTPServer.SocketAddress(requestChannel.channel.channel.localAddress),
                         validatedPeerCertificateChain: result.validatedPeerCertificateChain
                     )
@@ -166,7 +169,7 @@ extension NIOHTTPServer {
     ) -> ConnectionContext {
         ConnectionContext(
             httpVersion: .http2,
-            remoteAddress: try? NIOHTTPServer.SocketAddress(connectionChannel.remoteAddress),
+            remotePath: RemotePath(connectionChannel.remoteAddress, validation: .notApplicable),
             localAddress: try? NIOHTTPServer.SocketAddress(connectionChannel.localAddress),
             validatedPeerCertificateChain: validatedPeerCertificateChain
         )

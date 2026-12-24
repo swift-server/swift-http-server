@@ -71,7 +71,7 @@ struct ConnectionHandlerExample {
             try await server.serve { connection, context in
                 var connection = Optional(connection)
                 await withLogger(mergingMetadata: [
-                    "peer": .string(context.remoteAddress.map { "\($0)" } ?? "unknown"),
+                    "peer": .string(context.remotePath.map { "\($0.address)" } ?? "unknown"),
                     "http": .string(context.httpVersion.rawValue),
                 ]) { connectionLogger in
                     connectionLogger.info("connection accepted")
