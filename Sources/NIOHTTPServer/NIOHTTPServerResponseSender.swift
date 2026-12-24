@@ -17,6 +17,13 @@ import NIOHTTPTypes
 import Synchronization
 
 @available(anyAppleOS 27.0, *)
+@inline(__always)
+private func preconditionResponseMayIncludeBody(_ status: HTTPResponse.Status) {
+    precondition(status.kind != .informational)
+    precondition(status != .noContent && status != .notModified)
+}
+
+@available(anyAppleOS 27.0, *)
 extension NIOHTTPServer {
     public struct ResponseSender: HTTPResponseSender, ~Copyable {
         let writer: NIOAsyncChannelOutboundWriter<HTTPResponsePart>
@@ -61,10 +68,11 @@ extension NIOHTTPServer {
             return Writer(
                 writer: self.writer,
                 exchangeState: self.exchangeState,
+                status: response.status,
                 datagramStreamFuture: self.datagramStreamFuture
             )
             #else
-            return Writer(writer: self.writer, exchangeState: self.exchangeState)
+            return Writer(writer: self.writer, exchangeState: self.exchangeState, status: response.status)
             #endif
         }
 
@@ -74,6 +82,9 @@ extension NIOHTTPServer {
             trailer: HTTPFields? = nil
         ) async throws where Buffer: RangeReplaceableContainer, Buffer.Element == UInt8, Buffer: ~Copyable {
             precondition(response.status.kind != .informational)
+            if !buffer.isEmpty {
+                preconditionResponseMayIncludeBody(response.status)
+            }
             if buffer.isEmpty {
                 try await self.writer.write(contentsOf: [.head(response), .end(trailer)])
             } else {
@@ -100,12 +111,17 @@ extension NIOHTTPServer.ResponseSender {
         /// The response sender's access to the exchange state.
         let exchangeState: NIOHTTPServer.ExchangeState.ResponseHandle
 
+        /// The status code of the response whose body is being written.
+        let status: HTTPResponse.Status
+
         init(
             writer: NIOAsyncChannelOutboundWriter<HTTPResponsePart>,
-            exchangeState: consuming NIOHTTPServer.ExchangeState.ResponseHandle
+            exchangeState: consuming NIOHTTPServer.ExchangeState.ResponseHandle,
+            status: HTTPResponse.Status = .ok
         ) {
             self.writer = writer
             self.exchangeState = exchangeState
+            self.status = status
         }
 
         #if UnstableHTTPDatagrams
@@ -115,10 +131,12 @@ extension NIOHTTPServer.ResponseSender {
         init(
             writer: NIOAsyncChannelOutboundWriter<HTTPResponsePart>,
             exchangeState: consuming NIOHTTPServer.ExchangeState.ResponseHandle,
+            status: HTTPResponse.Status = .ok,
             datagramStreamFuture: EventLoopFuture<HTTP3UnreliableDatagramStream>? = nil
         ) {
             self.writer = writer
             self.exchangeState = exchangeState
+            self.status = status
             self.datagramStreamFuture = datagramStreamFuture
         }
         #endif
@@ -126,6 +144,7 @@ extension NIOHTTPServer.ResponseSender {
         public mutating func write(
             buffer: inout some RangeReplaceableContainer<UInt8> & ~Copyable
         ) async throws(WriteFailure) {
+            preconditionResponseMayIncludeBody(self.status)
             try await self.writer.write(.body(ByteBuffer(draining: &buffer)))
         }
 
@@ -134,6 +153,7 @@ extension NIOHTTPServer.ResponseSender {
             finalElement: consuming HTTPFields?
         ) async throws(WriteFailure) {
             if !buffer.isEmpty {
+                preconditionResponseMayIncludeBody(self.status)
                 try await self.writer.write(.body(ByteBuffer(draining: &buffer)))
             }
             try await self.writer.write(.end(finalElement))
