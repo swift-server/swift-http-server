@@ -17,20 +17,18 @@ import Synchronization
 
 @available(anyAppleOS 27.0, *)
 extension NIOHTTPServer {
-    // TODO: this is just a placeholder.
-    // Replace with the event in https://github.com/apple/swift-nio-quic-helpers/pull/14
     /// Something that happened on a connection, as reported to the handler passed to
     /// ``ConnectionContext/withConnectionEventHandler(operation:onEvent:)``.
     @nonexhaustive
     public enum ConnectionEvent: Sendable, Hashable {
-        /// The peer's address changed, or is being reported for the first time.
+        /// The path to the peer changed, or is being reported for the first time.
         ///
-        /// A handler is called with this once when it is registered, with the address the peer has at that point, and
-        /// then again whenever the address changes. Over HTTP/3, a client can migrate its QUIC connection to a new
-        /// network path (RFC 9000 § 9): for example, when it moves from Wi-Fi to cellular, or when a NAT rebinds the
-        /// port it is reachable on. The associated value is the peer's address, which
-        /// ``ConnectionContext/remoteAddress`` reports from then on.
-        case remoteAddressChanged(NIOHTTPServer.SocketAddress)
+        /// A handler is called with this once when it is registered, with the path the peer has at that point, and
+        /// then again whenever the path changes. Over HTTP/3, a client can migrate its QUIC connection to a new network
+        /// path (RFC 9000 § 9): for example, when it moves from Wi-Fi to cellular, or when a NAT rebinds the port it is
+        /// reachable on. The new path isn't validated when it is first reported, and is reported again once it is.
+        /// The associated value is the peer's path, which ``ConnectionContext/remotePath`` reports from then on.
+        case networkPathChange(NIOHTTPServer.RemotePath)
     }
 }
 
@@ -67,20 +65,26 @@ final class ConnectionEventManager: Sendable {
     private let handlers = Mutex<[Handler]>([])
     private let nextHandlerID = Atomic<Int>(0)
 
-    /// The peer's address.
+    /// What is known about a connection, and is changed by its events.
+    private struct ConnectionInformation: Sendable {
+        /// The path to the peer, when its address is known.
+        var remotePath: NIOHTTPServer.RemotePath?
+    }
+
+    /// The connection's current state.
     ///
     /// It has a lock of its own so that a handler, which runs while holding the lock of `handlers`, can read it. That
     /// lock is only ever taken while already holding the lock of `handlers`, or on its own, and never the other way
     /// round.
-    private let currentRemoteAddress: NIOLockedValueBox<NIOHTTPServer.SocketAddress?>
+    private let information: NIOLockedValueBox<ConnectionInformation>
 
-    init(remoteAddress: NIOHTTPServer.SocketAddress?) {
-        self.currentRemoteAddress = NIOLockedValueBox(remoteAddress)
+    init(remotePath: NIOHTTPServer.RemotePath?) {
+        self.information = NIOLockedValueBox(ConnectionInformation(remotePath: remotePath))
     }
 
-    /// The peer's address, when known.
-    var remoteAddress: NIOHTTPServer.SocketAddress? {
-        self.currentRemoteAddress.withLockedValue { $0 }
+    /// The path to the peer, when its address is known.
+    var remotePath: NIOHTTPServer.RemotePath? {
+        self.information.withLockedValue { $0.remotePath }
     }
 
     /// Registers `handler`, calls it with the connection's current state, and returns an ID to remove it with. From
@@ -92,8 +96,8 @@ final class ConnectionEventManager: Sendable {
         self.handlers.withLock { handlers in
             // Events are delivered under this same lock, so none can arrive between reading the state and adding the
             // handler.
-            if let address = self.remoteAddress {
-                registeredHandler(.remoteAddressChanged(address))
+            if let path = self.remotePath {
+                registeredHandler(.networkPathChange(path))
             }
             handlers.append(registeredHandler)
         }
@@ -113,8 +117,8 @@ final class ConnectionEventManager: Sendable {
     func send(_ event: NIOHTTPServer.ConnectionEvent) {
         self.handlers.withLock { handlers in
             switch event {
-            case .remoteAddressChanged(let address):
-                self.currentRemoteAddress.withLockedValue { $0 = address }
+            case .networkPathChange(let path):
+                self.information.withLockedValue { $0.remotePath = path }
             }
 
             for handler in handlers {

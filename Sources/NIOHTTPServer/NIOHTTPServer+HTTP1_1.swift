@@ -82,7 +82,7 @@ extension NIOHTTPServer {
             try await requestChannel.executeThenClose { inbound, outbound in
                 let context = ConnectionContext(
                     httpVersion: .plaintextHTTP1_1,
-                    remoteAddress: try? NIOHTTPServer.SocketAddress(requestChannel.channel.remoteAddress),
+                    remotePath: RemotePath(requestChannel.channel.remoteAddress, validation: .notApplicable),
                     localAddress: try? NIOHTTPServer.SocketAddress(requestChannel.channel.localAddress),
                     validatedPeerCertificateChain: nil
                 )

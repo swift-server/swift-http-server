@@ -59,7 +59,7 @@ extension HTTPServerCapability {
     ///
     /// Servers whose request context conforms to this capability let request
     /// handlers react to changes in the connection beneath them, such as the
-    /// peer's address changing when a client migrates an HTTP/3 connection to
+    /// path to the peer changing when a client migrates an HTTP/3 connection to
     /// a new network path.
     public protocol ConnectionEvents: RequestContext {
         /// Runs `operation` while `onEvent` is called for each event that happens on the connection carrying the
@@ -67,7 +67,7 @@ extension HTTPServerCapability {
         ///
         /// `onEvent` is registered before `operation` starts and removed once it finishes. It is first called with the
         /// connection's current state, before `operation` starts, and then with each change while `operation` is
-        /// running. Events are not buffered.
+        /// running, so it never misses a change or hears about one twice. Events are not buffered.
         ///
         /// - Parameters:
         ///   - operation: The work to run, typically the rest of the request handler.

@@ -51,7 +51,7 @@ extension NIOHTTPServer.RequestContext: HTTPServerCapability.ConnectionInfo {
     /// Returns `nil` if the underlying transport could not report an address
     /// or if the address is of an unsupported kind.
     public var remoteAddress: NIOHTTPServer.SocketAddress? {
-        self.connectionContext.remoteAddress
+        self.connectionContext.remotePath?.address
     }
 
     /// The local address the connection is bound to, when known.
@@ -85,7 +85,7 @@ extension NIOHTTPServer.RequestContext: HTTPServerCapability.PeerCertificate {
 @available(anyAppleOS 27.0, *)
 extension NIOHTTPServer.RequestContext: HTTPServerCapability.ConnectionEvents {
     /// Runs `operation` while `onEvent` is called for each event that happens on the connection carrying this request,
-    /// such as the peer's address changing.
+    /// such as the path to the peer changing.
     ///
     /// See ``NIOHTTPServer/ConnectionContext/withConnectionEventHandler(operation:onEvent:)`` for details.
     public func withConnectionEventHandler<Return, Failure: Error>(

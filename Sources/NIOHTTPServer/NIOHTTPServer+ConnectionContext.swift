@@ -36,8 +36,9 @@ extension NIOHTTPServer {
     /// Connection-scoped state.
     ///
     /// Carries connection-scoped data such as the negotiated HTTP version, the
-    /// peer / local addresses, and the peer's validated certificate chain (when
-    /// applicable), along with the events that happen on the connection.
+    /// path to the peer, the local address, and the peer's validated certificate
+    /// chain (when applicable), along with the events that happen on the
+    /// connection.
     ///
     /// User code accesses this state via the corresponding ``RequestContext``
     /// capabilities (``HTTPServerCapability/ConnectionInfo``,
@@ -50,12 +51,13 @@ extension NIOHTTPServer {
         /// The application-level HTTP version negotiated for this connection.
         public let httpVersion: HTTPVersion
 
-        /// The peer's address, when known.
+        /// The path to the peer, when its address is known.
         ///
         /// Over HTTP/3 this can change during the connection's lifetime, when the client migrates the connection to a
-        /// new network path. ``withConnectionEventHandler(operation:onEvent:)`` reports each change.
-        public var remoteAddress: NIOHTTPServer.SocketAddress? {
-            self.eventManager.remoteAddress
+        /// new network path, and when that path is validated. ``withConnectionEventHandler(operation:onEvent:)`` reports
+        /// each change.
+        public var remotePath: NIOHTTPServer.RemotePath? {
+            self.eventManager.remotePath
         }
 
         /// The local address the connection is bound to, when known.
@@ -72,28 +74,31 @@ extension NIOHTTPServer {
 
         init(
             httpVersion: HTTPVersion,
-            remoteAddress: NIOHTTPServer.SocketAddress? = nil,
+            remotePath: NIOHTTPServer.RemotePath? = nil,
             localAddress: NIOHTTPServer.SocketAddress? = nil,
             validatedPeerCertificateChain: X509.ValidatedCertificateChain? = nil
         ) {
             self.httpVersion = httpVersion
             self.localAddress = localAddress
             self.validatedPeerCertificateChain = validatedPeerCertificateChain
-            self.eventManager = ConnectionEventManager(remoteAddress: remoteAddress)
+            self.eventManager = ConnectionEventManager(remotePath: remotePath)
         }
 
         /// Runs `operation` while `onEvent` is called for each event that happens on the connection.
         ///
-        /// Use this to react to changes in the connection beneath a request, such as the peer's address changing when a
-        /// client migrates an HTTP/3 connection to a new network path:
+        /// Use this to react to changes in the connection beneath a request, such as the path to the peer changing when
+        /// a client migrates an HTTP/3 connection to a new network path:
         ///
         /// ```swift
         /// try await requestContext.withConnectionEventHandler {
         ///     try await handleRequest()
         /// } onEvent: { event in
         ///     switch event {
-        ///     case .remoteAddressChanged(let address):
-        ///         logger.info("Client migrated", metadata: ["address": "\(address)"])
+        ///     case .networkPathChange(let path):
+        ///         logger.info(
+        ///             "Client migrated",
+        ///             metadata: ["address": "\(path.address)", "validation": "\(path.validation)"]
+        ///         )
         ///     default:
         ///         break
         ///     }
@@ -102,7 +107,8 @@ extension NIOHTTPServer {
         ///
         /// `onEvent` is registered before `operation` starts and removed once it finishes, whether it returns or throws.
         /// It is first called with the connection's current state, before `operation` starts, and then with each change
-        /// while `operation` is running: there is no need to also read the state from the context. Events are not buffered.
+        /// while `operation` is running, so it never misses a change or hears about one twice: there is no need to also
+        /// read the state from the context. Events are not buffered.
         ///
         /// - Parameters:
         ///   - operation: The work to run, typically the rest of the request handler.

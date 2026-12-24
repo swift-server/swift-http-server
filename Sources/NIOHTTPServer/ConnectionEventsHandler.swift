@@ -14,8 +14,12 @@
 
 import NIOCore
 
-/// This channel handler keeps a connection's ``NIOHTTPServer/ConnectionContext`` current with the events fired into the
-/// connection channel's pipeline, and passes them on to the handlers registered with
+#if HTTP3
+import NIOQUICHelpers
+#endif
+
+/// This channel handler keeps a connection's ``NIOHTTPServer/ConnectionContext`` current with the events the QUIC stack
+/// fires into the connection channel's pipeline, and passes them on to the handlers registered with
 /// ``NIOHTTPServer/ConnectionContext/withConnectionEventHandler(operation:onEvent:)``.
 ///
 /// Only HTTP/3 connection channels have one: a QUIC connection can migrate to a new network path, whereas a TCP
@@ -32,12 +36,33 @@ final class ConnectionEventsHandler: ChannelInboundHandler, RemovableChannelHand
     }
 
     func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
-        // TODO: Translate the QUIC stack's own events (for example, the peer migrating the connection to a new path, or
-        // a new path being validated) into `ConnectionEvent`s, once it fires them into the connection channel.
-        if let event = event as? NIOHTTPServer.ConnectionEvent {
-            self.connectionContext.connectionEventReceived(event)
+        if let connectionEvent = NIOHTTPServer.ConnectionEvent(pipelineEvent: event) {
+            self.connectionContext.connectionEventReceived(connectionEvent)
         }
 
         context.fireUserInboundEventTriggered(event)
+    }
+}
+
+@available(anyAppleOS 27.0, *)
+extension NIOHTTPServer.ConnectionEvent {
+    /// Creates the event that reports `pipelineEvent`, an event fired into a connection channel's pipeline, or returns
+    /// `nil` if it isn't one that is reported.
+    init?(pipelineEvent: Any) {
+        #if HTTP3
+        // The QUIC stack reports the active path changing, whether the peer migrated the connection to a new path or a
+        // new path was validated.
+        if let update = pipelineEvent as? QUICPathUpdateEvent,
+            let path = NIOHTTPServer.RemotePath(
+                update.remoteAddress,
+                validation: update.isValidated ? .validated : .unvalidated
+            )
+        {
+            self = .networkPathChange(path)
+            return
+        }
+        #endif
+
+        return nil
     }
 }

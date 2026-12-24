@@ -50,7 +50,7 @@ where
         context: NIOHTTPServer.ConnectionContext
     ) async throws {
         self.state.connectionInvocations.withLockedValue { $0 += 1 }
-        self.state.observedRemoteAddresses.withLockedValue { $0.append(context.remoteAddress) }
+        self.state.observedRemoteAddresses.withLockedValue { $0.append(context.remotePath?.address) }
         self.state.observedLocalAddresses.withLockedValue { $0.append(context.localAddress) }
 
         let connectionLocalCounter = NIOLockedValueBox(0)
